@@ -661,6 +661,42 @@ struct UVCHardwareTestSuite {
             try expect(unauthedClient, "Session marked authenticated")
         }
 
+        runTest("20. Startup Presets Apply Only When Enabled, Never from One-Shot Tools (webcamctl)") {
+            let suiteName = "com.webcamcontroller.startuppreset.\(UUID().uuidString)"
+            let testDefaults = UserDefaults(suiteName: suiteName)!
+            defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+            let manager = CameraManager(defaults: testDefaults, enableHotplugWatcher: false)
+            defer { manager.shutdown() }
+
+            guard let camera = manager.selectedCamera else {
+                throw TestSkipped(reason: "no physical USB UVC camera attached")
+            }
+            let originalSnapshot = camera.captureSnapshot()
+            defer { camera.applySnapshot(originalSnapshot) }
+
+            let original = camera.brightness.current
+            let presetBrightness = (original + 12 <= camera.brightness.maximum) ? (original + 12) : (original - 12)
+            manager.presetStore.upsertPreset(
+                name: "Startup",
+                for: camera.identity,
+                snapshot: CameraSettingsSnapshot(brightness: presetBrightness),
+                loadAtStart: true
+            )
+
+            // A) Constructed like webcamctl: sees the camera as newly connected, must leave it alone
+            let toolManager = CameraManager(defaults: testDefaults, enableHotplugWatcher: false)
+            defer { toolManager.shutdown() }
+            camera.refreshAllFromHardware()
+            try expectEqual(camera.brightness.current, original, "Startup preset not applied by a one-shot tool")
+
+            // B) Opted in (the app's default): startup preset applied on connect
+            let appManager = CameraManager(defaults: testDefaults, enableHotplugWatcher: false, applyStartupPresets: true)
+            defer { appManager.shutdown() }
+            camera.refreshAllFromHardware()
+            try expectEqual(camera.brightness.current, presetBrightness, "Startup preset applied when enabled")
+        }
+
         print("---------------------------------------------------------------")
         print(" Summary: \(passed) passed, \(skipped) skipped, \(failed) failed")
         print("===============================================================")

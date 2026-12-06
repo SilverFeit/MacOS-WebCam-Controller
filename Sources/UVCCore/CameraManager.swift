@@ -161,6 +161,7 @@ public final class CameraManager: ObservableObject {
     private var slowModeFixAttemptsInSession: Int = 0
     private var everSeenCallAppsInSession: [String] = []
     private let backgroundMonitorsEnabled: Bool
+    private let startupPresetsEnabled: Bool
 
     private enum Keys {
         static let configuredCameraID = "com.webcamcontroller.configuredCameraID"
@@ -218,7 +219,8 @@ public final class CameraManager: ObservableObject {
     public init(
         defaults: UserDefaults? = nil,
         enableHotplugWatcher: Bool = true,
-        enableBackgroundMonitors: Bool? = nil
+        enableBackgroundMonitors: Bool? = nil,
+        applyStartupPresets: Bool? = nil
     ) {
         let resolvedDefaults = defaults ?? Self.sharedDefaults()
         self.defaults = resolvedDefaults
@@ -226,6 +228,8 @@ public final class CameraManager: ObservableObject {
         self.updateChecker = UpdateChecker()
         self.webSocketServer = WebSocketControlServer()
         self.backgroundMonitorsEnabled = enableBackgroundMonitors ?? enableHotplugWatcher
+        // One-shot tools (webcamctl, diagnostics) must not rewrite the camera on every run.
+        self.startupPresetsEnabled = applyStartupPresets ?? enableHotplugWatcher
 
         self.configuredCameraID = resolvedDefaults.string(forKey: Keys.configuredCameraID) ?? ""
         self.isHardwareLockEnabled = resolvedDefaults.object(forKey: Keys.isHardwareLockEnabled) as? Bool ?? false
@@ -363,7 +367,7 @@ public final class CameraManager: ObservableObject {
         }
 
         // Apply startup presets to newly connected cameras if enabled
-        if autoLoadPresetOnConnect && isConfigurationEnabled {
+        if startupPresetsEnabled && autoLoadPresetOnConnect && isConfigurationEnabled {
             for cam in cameras where !appliedStartupForRuntimeIDs.contains(cam.identity.runtimeID) {
                 appliedStartupForRuntimeIDs.insert(cam.identity.runtimeID)
                 if let startup = presetStore.startupPreset(for: cam.identity) {
