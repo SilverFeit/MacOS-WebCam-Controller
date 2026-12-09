@@ -4,15 +4,19 @@ on:
   push:
     tags: ["v*"]
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
 jobs:
   release:
     name: Build, Verify & Publish Release
-    # Same retired macos-14 image as CI. This workflow only runs on version tags,
-    # so an ordinary push to main does not start or cancel the CI check.
-    runs-on: macos-15
+    # macos-26 is GitHub's primary Apple Silicon runner pool (ships Swift 6)
+    # and avoids the capacity timeouts seen on older macos-15 queues.
+    runs-on: macos-26
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

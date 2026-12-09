@@ -3,17 +3,19 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
     branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-test:
     name: Build App, CLI & Run Tests (macOS arm64)
-    # macos-14 was retired on 2026-11-02. Jobs that still request it are
-    # cancelled immediately: "The configuration 'macos-14-arm64-us-default' is not supported".
-    # macos-15 is a GitHub-hosted Apple Silicon image and ships Swift 6.
-    runs-on: macos-15
+    # macos-26 is GitHub's primary Apple Silicon runner pool (ships Swift 6)
+    # and avoids the capacity timeouts seen on older macos-15 queues.
+    runs-on: macos-26
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
