@@ -30,7 +30,7 @@ func expectEqual<T: Equatable>(_ actual: T, _ expected: T, _ label: String = "",
 @main
 struct UVCHardwareTestSuite {
     @MainActor
-    static func main() {
+    static func main() async {
         print("===============================================================")
         print(" WebCam Controller — Unit & Live USB Hardware Test Suite")
         print("===============================================================")
@@ -42,6 +42,20 @@ struct UVCHardwareTestSuite {
         func runTest(_ name: String, block: @MainActor () throws -> Void) {
             do {
                 try block()
+                passed += 1
+                print("  [PASS] \(name)")
+            } catch let skip as TestSkipped {
+                skipped += 1
+                print("  [SKIP] \(name) — \(skip.reason)")
+            } catch {
+                failed += 1
+                print("  [FAIL] \(name)\n         -> \(error)")
+            }
+        }
+
+        func runAsyncTest(_ name: String, block: @MainActor () async throws -> Void) async {
+            do {
+                try await block()
                 passed += 1
                 print("  [PASS] \(name)")
             } catch let skip as TestSkipped {
@@ -861,6 +875,98 @@ struct UVCHardwareTestSuite {
             manager.isRefreshingSelectedCamera = true
             manager.shutdown()
             try expectEqual(manager.isRefreshingSelectedCamera, false, "shutdown() clears refresh flag")
+        }
+
+        await runAsyncTest("23. Hardware Refresh Freshness Window & Stale Expiration Logic") {
+            let showcase = UVCCameraDevice.makeDocumentationShowcaseDevice()
+
+            try expect(showcase.lastHardwareRefreshAt == nil, "Showcase device starts with nil lastHardwareRefreshAt")
+            try expectEqual(showcase.isHardwareStateFresh(within: 3.0), false, "Nil refresh timestamp is never fresh")
+
+            let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+            showcase.markHardwareRefreshed(at: baseDate)
+
+            try expectEqual(showcase.isHardwareStateFresh(within: 3.0, now: baseDate), true, "Age 0s is fresh")
+            try expectEqual(showcase.isHardwareStateFresh(within: 3.0, now: baseDate.addingTimeInterval(2.9)), true, "Age 2.9s within 3.0s window is fresh")
+            try expectEqual(showcase.isHardwareStateFresh(within: 3.0, now: baseDate.addingTimeInterval(3.0)), true, "Age 3.0s at boundary is fresh")
+            try expectEqual(showcase.isHardwareStateFresh(within: 3.0, now: baseDate.addingTimeInterval(3.1)), false, "Age 3.1s exceeds 3.0s window")
+            try expectEqual(showcase.isHardwareStateFresh(within: 3.0, now: baseDate.addingTimeInterval(-1.0)), false, "Backwards clock jump is treated as stale")
+            try expectEqual(showcase.isHardwareStateFresh(within: 0.0, now: baseDate), false, "Zero maxAge disables freshness skip")
+            try expectEqual(showcase.isHardwareStateFresh(within: -1.0, now: baseDate), false, "Negative maxAge disables freshness skip")
+
+            showcase.markHardwareRefreshed(at: nil)
+            try expect(showcase.lastHardwareRefreshAt == nil, "Clearing refresh timestamp sets nil")
+            try expectEqual(showcase.isHardwareStateFresh(within: 3.0, now: baseDate), false, "Cleared refresh timestamp is stale")
+
+            let applied = await showcase.refreshAllFromHardwareAsync(syncLockedTarget: false)
+            try expectEqual(applied, false, "Async refresh returns false cleanly without a hardware handle")
+            try expect(showcase.lastHardwareRefreshAt == nil, "Handleless async refresh leaves timestamp nil")
+        }
+
+        await runAsyncTest("24. Off-Main-Thread Async Hardware Refresh, Freshness Update, Cancellation & Concurrent Write Safety") {
+            let suiteName = "com.webcamcontroller.asyncrefresh.\(UUID().uuidString)"
+            let testDefaults = UserDefaults(suiteName: suiteName)!
+            defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+            let manager = CameraManager(
+                defaults: testDefaults,
+                enableHotplugWatcher: false,
+                enableBackgroundMonitors: false
+            )
+            defer { manager.shutdown() }
+
+            guard let camera = manager.selectedCamera else {
+                throw TestSkipped(reason: "no physical USB UVC camera attached")
+            }
+            let id = camera.identity
+            let originalSnapshot = camera.captureSnapshot()
+            let originalBrightness = camera.brightness.current
+            defer { camera.applySnapshot(originalSnapshot) }
+
+            // A) Initial sync refresh on connect populates lastHardwareRefreshAt
+            try expect(camera.lastHardwareRefreshAt != nil, "Initial connect records lastHardwareRefreshAt")
+            try expectEqual(camera.isHardwareStateFresh(within: 5.0), true, "Fresh immediately after connect")
+
+            // B) Off-main-thread async refresh detects an external USB write and refreshes freshness timestamp
+            guard let vh = cuvc_open_device(id.locationId, id.vendorId, id.productId) else {
+                throw TestFailure("Failed to open independent verification handle")
+            }
+            defer { cuvc_close_device(vh) }
+
+            let targetBrightness = (originalBrightness + 7 <= camera.brightness.maximum)
+                ? (originalBrightness + 7)
+                : (originalBrightness - 7)
+            try expect(
+                cuvc_set_int(vh, UInt8(id.processingUnitId), UInt8(CUVC_PU_BRIGHTNESS_CONTROL.rawValue), 2, true, Int64(targetBrightness)),
+                "External brightness write succeeded"
+            )
+
+            camera.markHardwareRefreshed(at: Date.distantPast)
+            try expectEqual(camera.isHardwareStateFresh(within: 3.0), false, "Old timestamp is stale")
+
+            let applied = await camera.refreshAllFromHardwareAsync(syncLockedTarget: false)
+            try expectEqual(applied, true, "Async hardware refresh applied fresh snapshot")
+            try expectEqual(camera.brightness.current, targetBrightness, "Async refresh read external brightness change")
+            try expectEqual(camera.isHardwareStateFresh(within: 3.0), true, "Async refresh updated lastHardwareRefreshAt")
+
+            // C) Pre-cancelled task aborts cleanly without updating lastHardwareRefreshAt
+            camera.markHardwareRefreshed(at: nil)
+            let cancelledTask = Task { @MainActor in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return await camera.refreshAllFromHardwareAsync(syncLockedTarget: false)
+            }
+            let cancelledApplied = await cancelledTask.value
+            try expectEqual(cancelledApplied, false, "Cancelled async refresh does not apply")
+            try expect(camera.lastHardwareRefreshAt == nil, "Cancelled async refresh leaves timestamp nil")
+
+            // D) Local write while async refresh is in flight is not clobbered by stale background read
+            let inflightTask = Task { @MainActor in
+                await camera.refreshAllFromHardwareAsync(syncLockedTarget: false)
+            }
+            await Task.yield()
+            try expect(camera.setBrightness(originalBrightness), "Concurrent local brightness write succeeded")
+            _ = await inflightTask.value
+            try expectEqual(camera.brightness.current, originalBrightness, "Local write was not overwritten by in-flight async refresh")
         }
 
         print("---------------------------------------------------------------")

@@ -2,12 +2,118 @@ import Foundation
 import Combine
 import CUVCHardware
 
+private final class CUVCHandleBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rawHandle: OpaquePointer?
+
+    init(_ handle: OpaquePointer?) {
+        self.rawHandle = handle
+    }
+
+    var isOpen: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return rawHandle != nil
+    }
+
+    func withHandle<T>(_ body: (OpaquePointer) -> T) -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = rawHandle else { return nil }
+        return body(h)
+    }
+
+    func close() {
+        lock.lock()
+        let h = rawHandle
+        rawHandle = nil
+        lock.unlock()
+        if let h {
+            cuvc_close_device(h)
+        }
+    }
+
+    deinit {
+        if let h = rawHandle {
+            cuvc_close_device(h)
+        }
+    }
+}
+
+private final class CancellationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+}
+
+private struct StreamProbeResult: Sendable {
+    let streamModes: [UVCStreamResolutionMode]
+    let defaultStream: UVCStreamSelection?
+    let selectedStream: UVCStreamSelection?
+    let liveHardwareStream: UVCStreamSelection?
+    let isHardwareStreamingActive: Bool
+    let streamStatusNote: String
+}
+
+private struct HardwareProbeSnapshot: Sendable {
+    let autoExposureMode: AutoExposureModeState
+    let autoExposurePriority: BooleanControlState
+    let exposureTime: NumericRangeControlState
+    let focusAuto: BooleanControlState
+    let focusAbsolute: NumericRangeControlState
+    let irisAbsolute: NumericRangeControlState
+    let zoomAbsolute: NumericRangeControlState
+    let rollAbsolute: NumericRangeControlState
+    let scanningMode: BooleanControlState
+    let privacy: BooleanControlState
+    let panAbsolute: NumericRangeControlState
+    let tiltAbsolute: NumericRangeControlState
+
+    let backlightCompensation: NumericRangeControlState
+    let brightness: NumericRangeControlState
+    let contrast: NumericRangeControlState
+    let contrastAuto: BooleanControlState
+    let gain: NumericRangeControlState
+    let powerLineFrequency: NumericRangeControlState
+    let hue: NumericRangeControlState
+    let hueAuto: BooleanControlState
+    let saturation: NumericRangeControlState
+    let sharpness: NumericRangeControlState
+    let gamma: NumericRangeControlState
+    let whiteBalanceAuto: BooleanControlState
+    let whiteBalanceTemperature: NumericRangeControlState
+    let digitalMultiplier: NumericRangeControlState
+
+    let stream: StreamProbeResult
+    let vendorProfile: VendorProfile?
+    let vendorControls: [VendorXUControlState]
+}
+
 @MainActor
 public final class UVCCameraDevice: ObservableObject, Identifiable {
     public nonisolated var id: String { identity.runtimeID }
     public let identity: CameraIdentity
 
-    nonisolated(unsafe) private var handle: OpaquePointer?
+    private let handleBox: CUVCHandleBox
+    private nonisolated static let hardwareReadQueue = DispatchQueue(
+        label: "com.webcamcontroller.uvc.hardware-read",
+        qos: .userInitiated
+    )
+    private var localMutationCounter: UInt64 = 0
+
+    /// Timestamp of the last completed full hardware read (`refreshAllFromHardware` or `refreshAllFromHardwareAsync`).
+    public private(set) var lastHardwareRefreshAt: Date?
 
     // MARK: - Basic Controls (Exposure)
     @Published public private(set) var autoExposureMode = AutoExposureModeState()
@@ -58,10 +164,18 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     /// Desired user-configured state for Anti-Reset Hardware Lock
     public private(set) var lockedTargetSnapshot = CameraSettingsSnapshot()
 
-    public var isConnected: Bool { handle != nil }
+    public var isConnected: Bool { handleBox.isOpen }
 
-    private var ctUnit: UInt8 { UInt8(clamping: max(0, identity.cameraTerminalId)) }
-    private var puUnit: UInt8 { UInt8(clamping: max(0, identity.processingUnitId)) }
+    private var ctUnit: UInt8 { Self.ctUnit(for: identity) }
+    private var puUnit: UInt8 { Self.puUnit(for: identity) }
+
+    private nonisolated static func ctUnit(for identity: CameraIdentity) -> UInt8 {
+        UInt8(clamping: max(0, identity.cameraTerminalId))
+    }
+
+    private nonisolated static func puUnit(for identity: CameraIdentity) -> UInt8 {
+        UInt8(clamping: max(0, identity.processingUnitId))
+    }
 
     public init?(cInfo: CUVCDeviceInfo) {
         let ident = CameraIdentity(cInfo: cInfo)
@@ -69,13 +183,13 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
             return nil
         }
         self.identity = ident
-        self.handle = opened
+        self.handleBox = CUVCHandleBox(opened)
         refreshAllFromHardware(syncLockedTarget: true)
     }
 
     private init(showcaseIdentity: CameraIdentity) {
         self.identity = showcaseIdentity
-        self.handle = nil
+        self.handleBox = CUVCHandleBox(nil)
     }
 
     /// Deterministic offline UVC capability profile used exclusively by `--render-docs-assets`
@@ -180,89 +294,293 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     }
 
     public func disconnect() {
-        if let h = handle {
-            cuvc_close_device(h)
-            handle = nil
-        }
+        handleBox.close()
+    }
+
+    /// Returns `true` when the last completed full hardware read is within `maxAge` seconds of `now`.
+    /// Non-positive `maxAge` or a future timestamp (e.g. clock jump backwards) is treated as stale (`false`).
+    public func isHardwareStateFresh(within maxAge: TimeInterval, now: Date = Date()) -> Bool {
+        guard maxAge > 0, let last = lastHardwareRefreshAt else { return false }
+        let age = now.timeIntervalSince(last)
+        return age >= 0 && age <= maxAge
+    }
+
+    /// Updates or clears the recorded hardware refresh timestamp (primarily for deterministic testing).
+    public func markHardwareRefreshed(at date: Date? = Date()) {
+        lastHardwareRefreshAt = date
     }
 
     public func copyRawConfigurationDescriptor() -> [UInt8]? {
-        guard let h = handle else { return nil }
-        var buf = [UInt8](repeating: 0, count: 8192)
-        var outLen: UInt32 = 0
-        if cuvc_copy_config_descriptor(h, &buf, UInt32(buf.count), &outLen), outLen > 0 {
-            return Array(buf.prefix(Int(outLen)))
-        }
-        if outLen > UInt32(buf.count), outLen <= 65536 {
-            buf = [UInt8](repeating: 0, count: Int(outLen))
+        handleBox.withHandle { h -> [UInt8]? in
+            var buf = [UInt8](repeating: 0, count: 8192)
+            var outLen: UInt32 = 0
             if cuvc_copy_config_descriptor(h, &buf, UInt32(buf.count), &outLen), outLen > 0 {
                 return Array(buf.prefix(Int(outLen)))
             }
-        }
-        return nil
+            if outLen > UInt32(buf.count), outLen <= 65536 {
+                buf = [UInt8](repeating: 0, count: Int(outLen))
+                if cuvc_copy_config_descriptor(h, &buf, UInt32(buf.count), &outLen), outLen > 0 {
+                    return Array(buf.prefix(Int(outLen)))
+                }
+            }
+            return nil
+        } ?? nil
     }
 
     public var lastHardwareErrorDescription: String? {
-        guard let h = handle else { return nil }
-        let code = cuvc_get_last_error(h)
-        guard code != 0 else { return nil }
-        return DiagnosticsLogger.ioReturnDescription(code)
-    }
-
-    deinit {
-        if let h = handle {
-            cuvc_close_device(h)
+        guard let code = handleBox.withHandle({ cuvc_get_last_error($0) }), code != 0 else {
+            return nil
         }
+        return DiagnosticsLogger.ioReturnDescription(code)
     }
 
     // MARK: - Full Hardware Introspection
 
     public func refreshAllFromHardware(syncLockedTarget: Bool = false) {
-        guard handle != nil else { return }
+        guard handleBox.isOpen else { return }
+        guard let snapshot = Self.readHardwareSnapshot(
+            handleBox: handleBox,
+            identity: identity,
+            existingStreamModes: streamModes,
+            existingDefaultStream: defaultStream,
+            existingSelectedStream: selectedStream,
+            existingStatusNote: streamStatusNote,
+            syncLockedTarget: syncLockedTarget,
+            isCancelled: { false }
+        ) else {
+            return
+        }
+        applyHardwareProbeSnapshot(snapshot, syncLockedTarget: syncLockedTarget)
+    }
 
-        // Camera Terminal controls
-        autoExposureMode = probeAutoExposureMode()
-        autoExposurePriority = probeBoolControl(unit: ctUnit, selector: UInt8(CUVC_CT_AE_PRIORITY_CONTROL.rawValue))
-        exposureTime = probeIntControl(unit: ctUnit, selector: UInt8(CUVC_CT_EXPOSURE_TIME_ABSOLUTE_CONTROL.rawValue), bytes: 4, signed: false)
-        focusAuto = probeBoolControl(unit: ctUnit, selector: UInt8(CUVC_CT_FOCUS_AUTO_CONTROL.rawValue))
-        focusAbsolute = probeIntControl(unit: ctUnit, selector: UInt8(CUVC_CT_FOCUS_ABSOLUTE_CONTROL.rawValue), bytes: 2, signed: false)
-        irisAbsolute = probeIntControl(unit: ctUnit, selector: UInt8(CUVC_CT_IRIS_ABSOLUTE_CONTROL.rawValue), bytes: 2, signed: false)
-        zoomAbsolute = probeIntControl(unit: ctUnit, selector: UInt8(CUVC_CT_ZOOM_ABSOLUTE_CONTROL.rawValue), bytes: 2, signed: false)
-        rollAbsolute = probeIntControl(unit: ctUnit, selector: UInt8(CUVC_CT_ROLL_ABSOLUTE_CONTROL.rawValue), bytes: 2, signed: true)
-        scanningMode = probeBoolControl(unit: ctUnit, selector: UInt8(CUVC_CT_SCANNING_MODE_CONTROL.rawValue))
-        privacy = probeBoolControl(unit: ctUnit, selector: UInt8(CUVC_CT_PRIVACY_CONTROL.rawValue))
-        let (panState, tiltState) = probePanTiltControl()
-        panAbsolute = panState
-        tiltAbsolute = tiltState
+    /// Reads all UVC hardware registers off the main thread on a dedicated serial I/O queue,
+    /// then applies the snapshot atomically on `@MainActor`.
+    /// Returns `true` if a fresh snapshot was applied; `false` if disconnected, cancelled,
+    /// or superseded by a local write made while the background read was in flight.
+    @discardableResult
+    public func refreshAllFromHardwareAsync(syncLockedTarget: Bool = false) async -> Bool {
+        guard handleBox.isOpen else { return false }
+        let box = handleBox
+        let ident = identity
+        let existingModes = streamModes
+        let existingDefault = defaultStream
+        let existingSelected = selectedStream
+        let existingNote = streamStatusNote
+        let startMutation = localMutationCounter
+        let cancelFlag = CancellationFlag()
 
-        // Processing Unit controls
-        backlightCompensation = probeIntControl(unit: puUnit, selector: UInt8(CUVC_PU_BACKLIGHT_COMPENSATION_CONTROL.rawValue), bytes: 2, signed: false)
-        brightness = probeIntControl(unit: puUnit, selector: UInt8(CUVC_PU_BRIGHTNESS_CONTROL.rawValue), bytes: 2, signed: true)
-        contrast = probeIntControl(unit: puUnit, selector: UInt8(CUVC_PU_CONTRAST_CONTROL.rawValue), bytes: 2, signed: false)
-        contrastAuto = probeBoolControl(unit: puUnit, selector: UInt8(CUVC_PU_CONTRAST_AUTO_CONTROL.rawValue))
-        gain = probeIntControl(unit: puUnit, selector: UInt8(CUVC_PU_GAIN_CONTROL.rawValue), bytes: 2, signed: false)
-        powerLineFrequency = probePowerLineFrequency()
-        hue = probeIntControl(unit: puUnit, selector: UInt8(CUVC_PU_HUE_CONTROL.rawValue), bytes: 2, signed: true)
-        hueAuto = probeBoolControl(unit: puUnit, selector: UInt8(CUVC_PU_HUE_AUTO_CONTROL.rawValue))
-        saturation = probeIntControl(unit: puUnit, selector: UInt8(CUVC_PU_SATURATION_CONTROL.rawValue), bytes: 2, signed: false)
-        sharpness = probeIntControl(unit: puUnit, selector: UInt8(CUVC_PU_SHARPNESS_CONTROL.rawValue), bytes: 2, signed: false)
-        gamma = probeIntControl(unit: puUnit, selector: UInt8(CUVC_PU_GAMMA_CONTROL.rawValue), bytes: 2, signed: false)
-        whiteBalanceAuto = probeBoolControl(unit: puUnit, selector: UInt8(CUVC_PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL.rawValue))
-        whiteBalanceTemperature = probeIntControl(unit: puUnit, selector: UInt8(CUVC_PU_WHITE_BALANCE_TEMPERATURE_CONTROL.rawValue), bytes: 2, signed: false)
-        digitalMultiplier = probeIntControl(unit: puUnit, selector: UInt8(CUVC_PU_DIGITAL_MULTIPLIER_CONTROL.rawValue), bytes: 2, signed: false)
-
-        // UVC VideoStreaming Resolutions & Compatible FPS
-        if syncLockedTarget || streamModes.isEmpty {
-            probeStreamModes(preserveUserSelection: !syncLockedTarget)
-        } else {
-            refreshActiveStreamState(preserveUserSelection: true)
+        let snapshot: HardwareProbeSnapshot? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                Self.hardwareReadQueue.async {
+                    if cancelFlag.isCancelled || !box.isOpen {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let result = Self.readHardwareSnapshot(
+                        handleBox: box,
+                        identity: ident,
+                        existingStreamModes: existingModes,
+                        existingDefaultStream: existingDefault,
+                        existingSelectedStream: existingSelected,
+                        existingStatusNote: existingNote,
+                        syncLockedTarget: syncLockedTarget,
+                        isCancelled: { cancelFlag.isCancelled }
+                    )
+                    continuation.resume(returning: result)
+                }
+            }
+        } onCancel: {
+            cancelFlag.cancel()
         }
 
-        probeVendorControls()
+        guard !Task.isCancelled, !cancelFlag.isCancelled, handleBox.isOpen, let snapshot else {
+            return false
+        }
+        guard localMutationCounter == startMutation else {
+            return false
+        }
+        applyHardwareProbeSnapshot(snapshot, syncLockedTarget: syncLockedTarget)
+        return true
+    }
+
+    private func applyHardwareProbeSnapshot(
+        _ snapshot: HardwareProbeSnapshot,
+        syncLockedTarget: Bool,
+        refreshedAt: Date = Date()
+    ) {
+        autoExposureMode = snapshot.autoExposureMode
+        autoExposurePriority = snapshot.autoExposurePriority
+        exposureTime = snapshot.exposureTime
+        focusAuto = snapshot.focusAuto
+        focusAbsolute = snapshot.focusAbsolute
+        irisAbsolute = snapshot.irisAbsolute
+        zoomAbsolute = snapshot.zoomAbsolute
+        rollAbsolute = snapshot.rollAbsolute
+        scanningMode = snapshot.scanningMode
+        privacy = snapshot.privacy
+        panAbsolute = snapshot.panAbsolute
+        tiltAbsolute = snapshot.tiltAbsolute
+
+        backlightCompensation = snapshot.backlightCompensation
+        brightness = snapshot.brightness
+        contrast = snapshot.contrast
+        contrastAuto = snapshot.contrastAuto
+        gain = snapshot.gain
+        powerLineFrequency = snapshot.powerLineFrequency
+        hue = snapshot.hue
+        hueAuto = snapshot.hueAuto
+        saturation = snapshot.saturation
+        sharpness = snapshot.sharpness
+        gamma = snapshot.gamma
+        whiteBalanceAuto = snapshot.whiteBalanceAuto
+        whiteBalanceTemperature = snapshot.whiteBalanceTemperature
+        digitalMultiplier = snapshot.digitalMultiplier
+
+        streamModes = snapshot.stream.streamModes
+        defaultStream = snapshot.stream.defaultStream
+        selectedStream = snapshot.stream.selectedStream
+        liveHardwareStream = snapshot.stream.liveHardwareStream
+        isHardwareStreamingActive = snapshot.stream.isHardwareStreamingActive
+        streamStatusNote = snapshot.stream.streamStatusNote
+
+        vendorProfile = snapshot.vendorProfile
+        vendorControls = snapshot.vendorControls
+
+        lastHardwareRefreshAt = refreshedAt
 
         if syncLockedTarget {
             lockedTargetSnapshot = captureSnapshot()
         }
+    }
+
+    private nonisolated static func readHardwareSnapshot(
+        handleBox: CUVCHandleBox,
+        identity: CameraIdentity,
+        existingStreamModes: [UVCStreamResolutionMode],
+        existingDefaultStream: UVCStreamSelection?,
+        existingSelectedStream: UVCStreamSelection?,
+        existingStatusNote: String,
+        syncLockedTarget: Bool,
+        isCancelled: () -> Bool
+    ) -> HardwareProbeSnapshot? {
+        func shouldAbort() -> Bool {
+            isCancelled() || !handleBox.isOpen
+        }
+
+        let ct = ctUnit(for: identity)
+        let pu = puUnit(for: identity)
+
+        if shouldAbort() { return nil }
+        let autoExposureMode = probeAutoExposureMode(handleBox: handleBox, ctUnit: ct)
+        if shouldAbort() { return nil }
+        let autoExposurePriority = probeBoolControl(handleBox: handleBox, unit: ct, selector: UInt8(CUVC_CT_AE_PRIORITY_CONTROL.rawValue))
+        if shouldAbort() { return nil }
+        let exposureTime = probeIntControl(handleBox: handleBox, unit: ct, selector: UInt8(CUVC_CT_EXPOSURE_TIME_ABSOLUTE_CONTROL.rawValue), bytes: 4, signed: false)
+        if shouldAbort() { return nil }
+        let focusAuto = probeBoolControl(handleBox: handleBox, unit: ct, selector: UInt8(CUVC_CT_FOCUS_AUTO_CONTROL.rawValue))
+        if shouldAbort() { return nil }
+        let focusAbsolute = probeIntControl(handleBox: handleBox, unit: ct, selector: UInt8(CUVC_CT_FOCUS_ABSOLUTE_CONTROL.rawValue), bytes: 2, signed: false)
+        if shouldAbort() { return nil }
+        let irisAbsolute = probeIntControl(handleBox: handleBox, unit: ct, selector: UInt8(CUVC_CT_IRIS_ABSOLUTE_CONTROL.rawValue), bytes: 2, signed: false)
+        if shouldAbort() { return nil }
+        let zoomAbsolute = probeIntControl(handleBox: handleBox, unit: ct, selector: UInt8(CUVC_CT_ZOOM_ABSOLUTE_CONTROL.rawValue), bytes: 2, signed: false)
+        if shouldAbort() { return nil }
+        let rollAbsolute = probeIntControl(handleBox: handleBox, unit: ct, selector: UInt8(CUVC_CT_ROLL_ABSOLUTE_CONTROL.rawValue), bytes: 2, signed: true)
+        if shouldAbort() { return nil }
+        let scanningMode = probeBoolControl(handleBox: handleBox, unit: ct, selector: UInt8(CUVC_CT_SCANNING_MODE_CONTROL.rawValue))
+        if shouldAbort() { return nil }
+        let privacy = probeBoolControl(handleBox: handleBox, unit: ct, selector: UInt8(CUVC_CT_PRIVACY_CONTROL.rawValue))
+        if shouldAbort() { return nil }
+        let (panAbsolute, tiltAbsolute) = probePanTiltControl(handleBox: handleBox, ctUnit: ct)
+
+        if shouldAbort() { return nil }
+        let backlightCompensation = probeIntControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_BACKLIGHT_COMPENSATION_CONTROL.rawValue), bytes: 2, signed: false)
+        if shouldAbort() { return nil }
+        let brightness = probeIntControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_BRIGHTNESS_CONTROL.rawValue), bytes: 2, signed: true)
+        if shouldAbort() { return nil }
+        let contrast = probeIntControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_CONTRAST_CONTROL.rawValue), bytes: 2, signed: false)
+        if shouldAbort() { return nil }
+        let contrastAuto = probeBoolControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_CONTRAST_AUTO_CONTROL.rawValue))
+        if shouldAbort() { return nil }
+        let gain = probeIntControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_GAIN_CONTROL.rawValue), bytes: 2, signed: false)
+        if shouldAbort() { return nil }
+        let powerLineFrequency = probePowerLineFrequency(handleBox: handleBox, puUnit: pu, identity: identity)
+        if shouldAbort() { return nil }
+        let hue = probeIntControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_HUE_CONTROL.rawValue), bytes: 2, signed: true)
+        if shouldAbort() { return nil }
+        let hueAuto = probeBoolControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_HUE_AUTO_CONTROL.rawValue))
+        if shouldAbort() { return nil }
+        let saturation = probeIntControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_SATURATION_CONTROL.rawValue), bytes: 2, signed: false)
+        if shouldAbort() { return nil }
+        let sharpness = probeIntControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_SHARPNESS_CONTROL.rawValue), bytes: 2, signed: false)
+        if shouldAbort() { return nil }
+        let gamma = probeIntControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_GAMMA_CONTROL.rawValue), bytes: 2, signed: false)
+        if shouldAbort() { return nil }
+        let whiteBalanceAuto = probeBoolControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL.rawValue))
+        if shouldAbort() { return nil }
+        let whiteBalanceTemperature = probeIntControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_WHITE_BALANCE_TEMPERATURE_CONTROL.rawValue), bytes: 2, signed: false)
+        if shouldAbort() { return nil }
+        let digitalMultiplier = probeIntControl(handleBox: handleBox, unit: pu, selector: UInt8(CUVC_PU_DIGITAL_MULTIPLIER_CONTROL.rawValue), bytes: 2, signed: false)
+
+        if shouldAbort() { return nil }
+        let stream: StreamProbeResult
+        if syncLockedTarget || existingStreamModes.isEmpty {
+            stream = probeStreamModesSnapshot(
+                handleBox: handleBox,
+                existingSelectedStream: existingSelectedStream,
+                existingStatusNote: existingStatusNote,
+                preserveUserSelection: !syncLockedTarget
+            )
+        } else {
+            stream = probeActiveStreamSnapshot(
+                handleBox: handleBox,
+                streamModes: existingStreamModes,
+                defaultStream: existingDefaultStream,
+                existingSelectedStream: existingSelectedStream,
+                existingStatusNote: existingStatusNote,
+                preserveUserSelection: true
+            )
+        }
+
+        if shouldAbort() { return nil }
+        let (vendorProfile, vendorControls) = probeVendorControlsSnapshot(
+            handleBox: handleBox,
+            identity: identity,
+            isCancelled: isCancelled
+        )
+        if shouldAbort() { return nil }
+
+        return HardwareProbeSnapshot(
+            autoExposureMode: autoExposureMode,
+            autoExposurePriority: autoExposurePriority,
+            exposureTime: exposureTime,
+            focusAuto: focusAuto,
+            focusAbsolute: focusAbsolute,
+            irisAbsolute: irisAbsolute,
+            zoomAbsolute: zoomAbsolute,
+            rollAbsolute: rollAbsolute,
+            scanningMode: scanningMode,
+            privacy: privacy,
+            panAbsolute: panAbsolute,
+            tiltAbsolute: tiltAbsolute,
+            backlightCompensation: backlightCompensation,
+            brightness: brightness,
+            contrast: contrast,
+            contrastAuto: contrastAuto,
+            gain: gain,
+            powerLineFrequency: powerLineFrequency,
+            hue: hue,
+            hueAuto: hueAuto,
+            saturation: saturation,
+            sharpness: sharpness,
+            gamma: gamma,
+            whiteBalanceAuto: whiteBalanceAuto,
+            whiteBalanceTemperature: whiteBalanceTemperature,
+            digitalMultiplier: digitalMultiplier,
+            stream: stream,
+            vendorProfile: vendorProfile,
+            vendorControls: vendorControls
+        )
     }
 
     // MARK: - VideoStreaming Resolution & FPS Introspection / Negotiation
@@ -293,43 +611,113 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     }
 
     public func probeStreamModes(preserveUserSelection: Bool = false) {
-        guard let h = handle else {
-            streamModes = []
-            defaultStream = nil
-            selectedStream = nil
-            liveHardwareStream = nil
-            isHardwareStreamingActive = false
-            return
-        }
-
-        var rawModes = Array(repeating: CUVCStreamMode(), count: Int(CUVC_MAX_STREAM_MODES))
-        let count = Int(cuvc_enumerate_stream_modes(h, &rawModes, Int32(CUVC_MAX_STREAM_MODES)))
-        var parsed: [UVCStreamResolutionMode] = []
-        if count > 0 {
-            for idx in 0..<min(count, rawModes.count) {
-                if let m = UVCStreamResolutionMode(cMode: rawModes[idx]) {
-                    parsed.append(m)
-                }
-            }
-        }
-        streamModes = parsed
-        defaultStream = UVCStreamValidator.defaultSelection(in: parsed)
-        refreshActiveStreamState(preserveUserSelection: preserveUserSelection)
+        let result = Self.probeStreamModesSnapshot(
+            handleBox: handleBox,
+            existingSelectedStream: selectedStream,
+            existingStatusNote: streamStatusNote,
+            preserveUserSelection: preserveUserSelection
+        )
+        streamModes = result.streamModes
+        defaultStream = result.defaultStream
+        selectedStream = result.selectedStream
+        liveHardwareStream = result.liveHardwareStream
+        isHardwareStreamingActive = result.isHardwareStreamingActive
+        streamStatusNote = result.streamStatusNote
     }
 
     public func refreshActiveStreamState(preserveUserSelection: Bool = false) {
-        guard let h = handle, !streamModes.isEmpty else { return }
-        let vsIfc = selectedStream?.vsInterfaceNumber ?? streamModes.first?.vsInterfaceNumber ?? 1
-        var active = CUVCActiveStreamState()
-        if cuvc_get_active_stream_state(h, vsIfc, &active), active.isValid {
-            isHardwareStreamingActive = active.alternateSetting > 0
-            liveHardwareStream = UVCStreamValidator.selectionFromHardwareState(active, in: streamModes)
-        } else {
-            isHardwareStreamingActive = false
-            liveHardwareStream = nil
+        guard handleBox.isOpen, !streamModes.isEmpty else { return }
+        let result = Self.probeActiveStreamSnapshot(
+            handleBox: handleBox,
+            streamModes: streamModes,
+            defaultStream: defaultStream,
+            existingSelectedStream: selectedStream,
+            existingStatusNote: streamStatusNote,
+            preserveUserSelection: preserveUserSelection
+        )
+        selectedStream = result.selectedStream
+        liveHardwareStream = result.liveHardwareStream
+        isHardwareStreamingActive = result.isHardwareStreamingActive
+        streamStatusNote = result.streamStatusNote
+    }
+
+    private nonisolated static func probeStreamModesSnapshot(
+        handleBox: CUVCHandleBox,
+        existingSelectedStream: UVCStreamSelection?,
+        existingStatusNote: String,
+        preserveUserSelection: Bool
+    ) -> StreamProbeResult {
+        guard let parsed = handleBox.withHandle({ h -> [UVCStreamResolutionMode] in
+            var rawModes = Array(repeating: CUVCStreamMode(), count: Int(CUVC_MAX_STREAM_MODES))
+            let count = Int(cuvc_enumerate_stream_modes(h, &rawModes, Int32(CUVC_MAX_STREAM_MODES)))
+            var list: [UVCStreamResolutionMode] = []
+            if count > 0 {
+                for idx in 0..<min(count, rawModes.count) {
+                    if let m = UVCStreamResolutionMode(cMode: rawModes[idx]) {
+                        list.append(m)
+                    }
+                }
+            }
+            return list
+        }) else {
+            return StreamProbeResult(
+                streamModes: [],
+                defaultStream: nil,
+                selectedStream: nil,
+                liveHardwareStream: nil,
+                isHardwareStreamingActive: false,
+                streamStatusNote: existingStatusNote
+            )
         }
 
-        if preserveUserSelection, let existing = selectedStream,
+        let defStream = UVCStreamValidator.defaultSelection(in: parsed)
+        if parsed.isEmpty {
+            return StreamProbeResult(
+                streamModes: parsed,
+                defaultStream: defStream,
+                selectedStream: nil,
+                liveHardwareStream: nil,
+                isHardwareStreamingActive: false,
+                streamStatusNote: existingStatusNote
+            )
+        }
+        return probeActiveStreamSnapshot(
+            handleBox: handleBox,
+            streamModes: parsed,
+            defaultStream: defStream,
+            existingSelectedStream: existingSelectedStream,
+            existingStatusNote: existingStatusNote,
+            preserveUserSelection: preserveUserSelection
+        )
+    }
+
+    private nonisolated static func probeActiveStreamSnapshot(
+        handleBox: CUVCHandleBox,
+        streamModes: [UVCStreamResolutionMode],
+        defaultStream: UVCStreamSelection?,
+        existingSelectedStream: UVCStreamSelection?,
+        existingStatusNote: String,
+        preserveUserSelection: Bool
+    ) -> StreamProbeResult {
+        let vsIfc = existingSelectedStream?.vsInterfaceNumber ?? streamModes.first?.vsInterfaceNumber ?? 1
+        let activeResult = handleBox.withHandle { h -> (Bool, CUVCActiveStreamState) in
+            var active = CUVCActiveStreamState()
+            let ok = cuvc_get_active_stream_state(h, vsIfc, &active)
+            return (ok, active)
+        }
+
+        let isActive: Bool
+        let liveStream: UVCStreamSelection?
+        if let (ok, active) = activeResult, ok, active.isValid {
+            isActive = active.alternateSetting > 0
+            liveStream = UVCStreamValidator.selectionFromHardwareState(active, in: streamModes)
+        } else {
+            isActive = false
+            liveStream = nil
+        }
+
+        let resolvedSelected: UVCStreamSelection?
+        if preserveUserSelection, let existing = existingSelectedStream,
            let revalidated = UVCStreamValidator.validateSelection(
                modes: streamModes,
                desiredCodec: existing.codec,
@@ -337,20 +725,32 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
                desiredHeight: existing.height,
                desiredFPS: existing.fps
            ) {
-            selectedStream = revalidated
+            resolvedSelected = revalidated
         } else {
-            selectedStream = liveHardwareStream ?? defaultStream
+            resolvedSelected = liveStream ?? defaultStream
         }
 
-        if let live = liveHardwareStream {
-            if isHardwareStreamingActive {
-                streamStatusNote = "Active USB stream: \(live.detailedSummary)"
+        let note: String
+        if let live = liveStream {
+            if isActive {
+                note = "Active USB stream: \(live.detailedSummary)"
             } else {
-                streamStatusNote = "Hardware USB mode: \(live.detailedSummary)"
+                note = "Hardware USB mode: \(live.detailedSummary)"
             }
         } else if let def = defaultStream {
-            streamStatusNote = "Default USB mode: \(def.detailedSummary)"
+            note = "Default USB mode: \(def.detailedSummary)"
+        } else {
+            note = existingStatusNote
         }
+
+        return StreamProbeResult(
+            streamModes: streamModes,
+            defaultStream: defaultStream,
+            selectedStream: resolvedSelected,
+            liveHardwareStream: liveStream,
+            isHardwareStreamingActive: isActive,
+            streamStatusNote: note
+        )
     }
 
     @discardableResult
@@ -412,7 +812,7 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
 
     @discardableResult
     public func applyStreamSelection(_ selection: UVCStreamSelection) -> Bool {
-        guard let h = handle, !streamModes.isEmpty else { return false }
+        guard handleBox.isOpen, !streamModes.isEmpty else { return false }
         guard let validated = UVCStreamValidator.validateSelection(
             modes: streamModes,
             desiredCodec: selection.codec,
@@ -423,74 +823,92 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
             return false
         }
 
-        var currentActive = CUVCActiveStreamState()
-        _ = cuvc_get_active_stream_state(h, validated.vsInterfaceNumber, &currentActive)
+        let outcome: (
+            ok: Bool,
+            hostPipeLockedDifferentFrame: Bool,
+            negotiated: CUVCActiveStreamState,
+            liveStreamOverride: UVCStreamSelection?
+        )? = handleBox.withHandle { h in
+            var currentActive = CUVCActiveStreamState()
+            _ = cuvc_get_active_stream_state(h, validated.vsInterfaceNumber, &currentActive)
 
-        let hostPipeLockedDifferentFrame =
-            currentActive.isValid &&
-            currentActive.alternateSetting > 0 &&
-            (currentActive.formatIndex != validated.formatIndex || currentActive.frameIndex != validated.frameIndex)
+            let hostPipeLockedDifferentFrame =
+                currentActive.isValid &&
+                currentActive.alternateSetting > 0 &&
+                (currentActive.formatIndex != validated.formatIndex || currentActive.frameIndex != validated.frameIndex)
 
-        var negotiated = CUVCActiveStreamState()
-        if !hostPipeLockedDifferentFrame {
-            let ok = cuvc_negotiate_stream_state(
-                h,
-                validated.vsInterfaceNumber,
-                validated.formatIndex,
-                validated.frameIndex,
-                validated.interval100ns,
-                true,
-                &negotiated
-            )
-            guard ok else { return false }
+            var negotiated = CUVCActiveStreamState()
+            if !hostPipeLockedDifferentFrame {
+                let ok = cuvc_negotiate_stream_state(
+                    h,
+                    validated.vsInterfaceNumber,
+                    validated.formatIndex,
+                    validated.frameIndex,
+                    validated.interval100ns,
+                    true,
+                    &negotiated
+                )
+                return (ok, false, negotiated, nil)
+            } else {
+                // Host app (e.g. Photo Booth / Zoom) holds an active isochronous pipe locked to another frame size:
+                // 1) Stage requested format + resolution + FPS via VS_PROBE_CONTROL without overflowing host buffer
+                let probeOk = cuvc_negotiate_stream_state(
+                    h,
+                    validated.vsInterfaceNumber,
+                    validated.formatIndex,
+                    validated.frameIndex,
+                    validated.interval100ns,
+                    false,
+                    &negotiated
+                )
+                guard probeOk else { return (false, true, negotiated, nil) }
+
+                // 2) If the active host resolution also supports the chosen FPS, commit the FPS live on the active frame!
+                var liveOverride: UVCStreamSelection? = nil
+                if let activeMode = streamModes.first(where: {
+                    $0.vsInterfaceNumber == validated.vsInterfaceNumber &&
+                    $0.formatIndex == currentActive.formatIndex &&
+                    $0.frameIndex == currentActive.frameIndex
+                }), let compatibleOpt = activeMode.option(forFPS: validated.fps) {
+                    var liveCommit = CUVCActiveStreamState()
+                    if cuvc_negotiate_stream_state(
+                        h,
+                        validated.vsInterfaceNumber,
+                        currentActive.formatIndex,
+                        currentActive.frameIndex,
+                        compatibleOpt.interval100ns,
+                        true,
+                        &liveCommit
+                    ) {
+                        liveOverride = UVCStreamSelection(mode: activeMode, option: compatibleOpt)
+                    }
+                }
+                return (true, true, negotiated, liveOverride)
+            }
+        }
+
+        guard let outcome, outcome.ok else { return false }
+
+        if !outcome.hostPipeLockedDifferentFrame {
             selectedStream = validated
             liveHardwareStream = validated
-            isHardwareStreamingActive = negotiated.alternateSetting > 0
+            isHardwareStreamingActive = outcome.negotiated.alternateSetting > 0
             if isHardwareStreamingActive {
                 streamStatusNote = "Live USB stream updated: \(validated.detailedSummary)"
             } else {
                 streamStatusNote = "Committed to USB hardware: \(validated.detailedSummary)"
             }
         } else {
-            // Host app (e.g. Photo Booth / Zoom) holds an active isochronous pipe locked to another frame size:
-            // 1) Stage requested format + resolution + FPS via VS_PROBE_CONTROL without overflowing host buffer
-            let probeOk = cuvc_negotiate_stream_state(
-                h,
-                validated.vsInterfaceNumber,
-                validated.formatIndex,
-                validated.frameIndex,
-                validated.interval100ns,
-                false,
-                &negotiated
-            )
-            guard probeOk else { return false }
-
-            // 2) If the active host resolution also supports the chosen FPS, commit the FPS live on the active frame!
-            if let activeMode = streamModes.first(where: {
-                $0.vsInterfaceNumber == validated.vsInterfaceNumber &&
-                $0.formatIndex == currentActive.formatIndex &&
-                $0.frameIndex == currentActive.frameIndex
-            }), let compatibleOpt = activeMode.option(forFPS: validated.fps) {
-                var liveCommit = CUVCActiveStreamState()
-                if cuvc_negotiate_stream_state(
-                    h,
-                    validated.vsInterfaceNumber,
-                    currentActive.formatIndex,
-                    currentActive.frameIndex,
-                    compatibleOpt.interval100ns,
-                    true,
-                    &liveCommit
-                ) {
-                    liveHardwareStream = UVCStreamSelection(mode: activeMode, option: compatibleOpt)
-                }
+            if let liveOverride = outcome.liveStreamOverride {
+                liveHardwareStream = liveOverride
             }
-
             selectedStream = validated
             isHardwareStreamingActive = true
             let liveDesc = liveHardwareStream?.compactSummary ?? "active frame"
             streamStatusNote = "Host app locked \(liveDesc) · Staged \(validated.detailedSummary) on USB Probe"
         }
 
+        localMutationCounter &+= 1
         lockedTargetSnapshot.streamCodec = validated.codec.rawValue
         lockedTargetSnapshot.streamWidth = validated.width
         lockedTargetSnapshot.streamHeight = validated.height
@@ -500,41 +918,55 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
 
     // MARK: - Low-Level Probing Helpers
 
-    private func probeAutoExposureMode() -> AutoExposureModeState {
-        guard let h = handle else { return AutoExposureModeState() }
-        let sel = UInt8(CUVC_CT_AE_MODE_CONTROL.rawValue)
-        var info: UInt8 = 0
-        guard cuvc_get_info(h, ctUnit, sel, &info), info != 0 else {
-            return AutoExposureModeState()
-        }
+    private nonisolated static func probeAutoExposureMode(
+        handleBox: CUVCHandleBox,
+        ctUnit: UInt8
+    ) -> AutoExposureModeState {
+        handleBox.withHandle { h in
+            let sel = UInt8(CUVC_CT_AE_MODE_CONTROL.rawValue)
+            var info: UInt8 = 0
+            guard cuvc_get_info(h, ctUnit, sel, &info), info != 0 else {
+                return AutoExposureModeState()
+            }
 
-        let canSet = (info & UInt8(CUVC_INFO_SUPPORTS_SET.rawValue)) != 0
-        var resMask: Int64 = 0
-        if !cuvc_get_int(h, UInt8(CUVC_REQ_GET_RES.rawValue), ctUnit, sel, 1, false, &resMask) {
-            _ = cuvc_get_int(h, UInt8(CUVC_REQ_GET_MAX.rawValue), ctUnit, sel, 1, false, &resMask)
-        }
+            let canSet = (info & UInt8(CUVC_INFO_SUPPORTS_SET.rawValue)) != 0
+            var resMask: Int64 = 0
+            if !cuvc_get_int(h, UInt8(CUVC_REQ_GET_RES.rawValue), ctUnit, sel, 1, false, &resMask) {
+                _ = cuvc_get_int(h, UInt8(CUVC_REQ_GET_MAX.rawValue), ctUnit, sel, 1, false, &resMask)
+            }
 
-        var defRaw: Int64 = Int64(AutoExposureMode.aperturePriority.rawValue)
-        _ = cuvc_get_int(h, UInt8(CUVC_REQ_GET_DEF.rawValue), ctUnit, sel, 1, false, &defRaw)
+            var defRaw: Int64 = Int64(AutoExposureMode.aperturePriority.rawValue)
+            _ = cuvc_get_int(h, UInt8(CUVC_REQ_GET_DEF.rawValue), ctUnit, sel, 1, false, &defRaw)
 
-        var curRaw: Int64 = defRaw
-        _ = cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), ctUnit, sel, 1, false, &curRaw)
+            var curRaw: Int64 = defRaw
+            _ = cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), ctUnit, sel, 1, false, &curRaw)
 
-        let supported = AutoExposureMode.supportedModes(fromBitmask: Int(resMask))
-        let defMode = AutoExposureMode(rawValue: Int(defRaw)) ?? supported.first ?? .aperturePriority
-        let curMode = AutoExposureMode(rawValue: Int(curRaw)) ?? defMode
+            let supported = AutoExposureMode.supportedModes(fromBitmask: Int(resMask))
+            let defMode = AutoExposureMode(rawValue: Int(defRaw)) ?? supported.first ?? .aperturePriority
+            let curMode = AutoExposureMode(rawValue: Int(curRaw)) ?? defMode
 
-        return AutoExposureModeState(
-            isSupported: true,
-            canSet: canSet,
-            supportedBitmask: Int(resMask),
-            defaultMode: defMode,
-            current: curMode
-        )
+            return AutoExposureModeState(
+                isSupported: true,
+                canSet: canSet,
+                supportedBitmask: Int(resMask),
+                defaultMode: defMode,
+                current: curMode
+            )
+        } ?? AutoExposureModeState()
     }
 
-    private func probePowerLineFrequency() -> NumericRangeControlState {
-        var state = probeIntControl(unit: puUnit, selector: UInt8(CUVC_PU_POWER_LINE_FREQUENCY_CONTROL.rawValue), bytes: 1, signed: false)
+    private nonisolated static func probePowerLineFrequency(
+        handleBox: CUVCHandleBox,
+        puUnit: UInt8,
+        identity: CameraIdentity
+    ) -> NumericRangeControlState {
+        var state = probeIntControl(
+            handleBox: handleBox,
+            unit: puUnit,
+            selector: UInt8(CUVC_PU_POWER_LINE_FREQUENCY_CONTROL.rawValue),
+            bytes: 1,
+            signed: false
+        )
         if state.isSupported && state.maximum <= state.minimum {
             state.minimum = 0
             state.maximum = 2
@@ -548,113 +980,129 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         return state
     }
 
-    private func probeBoolControl(unit: UInt8, selector: UInt8) -> BooleanControlState {
-        guard let h = handle else { return BooleanControlState() }
-        var info: UInt8 = 0
-        guard cuvc_get_info(h, unit, selector, &info), info != 0 else {
-            return BooleanControlState()
-        }
-        let canSet = (info & UInt8(CUVC_INFO_SUPPORTS_SET.rawValue)) != 0
-        var defVal: Int64 = 0
-        let hasDef = cuvc_get_int(h, UInt8(CUVC_REQ_GET_DEF.rawValue), unit, selector, 1, false, &defVal)
-        var curVal: Int64 = hasDef ? defVal : 0
-        let hasCur = cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), unit, selector, 1, false, &curVal)
-        if !hasCur && !hasDef {
-            return BooleanControlState()
-        }
-        return BooleanControlState(
-            isSupported: true,
-            canSet: canSet,
-            defaultValue: defVal != 0,
-            current: curVal != 0
-        )
+    private nonisolated static func probeBoolControl(
+        handleBox: CUVCHandleBox,
+        unit: UInt8,
+        selector: UInt8
+    ) -> BooleanControlState {
+        handleBox.withHandle { h in
+            var info: UInt8 = 0
+            guard cuvc_get_info(h, unit, selector, &info), info != 0 else {
+                return BooleanControlState()
+            }
+            let canSet = (info & UInt8(CUVC_INFO_SUPPORTS_SET.rawValue)) != 0
+            var defVal: Int64 = 0
+            let hasDef = cuvc_get_int(h, UInt8(CUVC_REQ_GET_DEF.rawValue), unit, selector, 1, false, &defVal)
+            var curVal: Int64 = hasDef ? defVal : 0
+            let hasCur = cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), unit, selector, 1, false, &curVal)
+            if !hasCur && !hasDef {
+                return BooleanControlState()
+            }
+            return BooleanControlState(
+                isSupported: true,
+                canSet: canSet,
+                defaultValue: defVal != 0,
+                current: curVal != 0
+            )
+        } ?? BooleanControlState()
     }
 
-    private func probeIntControl(unit: UInt8, selector: UInt8, bytes: UInt8, signed: Bool) -> NumericRangeControlState {
-        guard let h = handle else { return NumericRangeControlState() }
-        var info: UInt8 = 0
-        guard cuvc_get_info(h, unit, selector, &info), info != 0 else {
-            return NumericRangeControlState()
-        }
+    private nonisolated static func probeIntControl(
+        handleBox: CUVCHandleBox,
+        unit: UInt8,
+        selector: UInt8,
+        bytes: UInt8,
+        signed: Bool
+    ) -> NumericRangeControlState {
+        handleBox.withHandle { h in
+            var info: UInt8 = 0
+            guard cuvc_get_info(h, unit, selector, &info), info != 0 else {
+                return NumericRangeControlState()
+            }
 
-        let canSet = (info & UInt8(CUVC_INFO_SUPPORTS_SET.rawValue)) != 0
-        var minVal: Int64 = 0
-        var maxVal: Int64 = 0
-        let hasMin = cuvc_get_int(h, UInt8(CUVC_REQ_GET_MIN.rawValue), unit, selector, bytes, signed, &minVal)
-        let hasMax = cuvc_get_int(h, UInt8(CUVC_REQ_GET_MAX.rawValue), unit, selector, bytes, signed, &maxVal)
+            let canSet = (info & UInt8(CUVC_INFO_SUPPORTS_SET.rawValue)) != 0
+            var minVal: Int64 = 0
+            var maxVal: Int64 = 0
+            let hasMin = cuvc_get_int(h, UInt8(CUVC_REQ_GET_MIN.rawValue), unit, selector, bytes, signed, &minVal)
+            let hasMax = cuvc_get_int(h, UInt8(CUVC_REQ_GET_MAX.rawValue), unit, selector, bytes, signed, &maxVal)
 
-        var stepVal: Int64 = 1
-        if !cuvc_get_int(h, UInt8(CUVC_REQ_GET_RES.rawValue), unit, selector, bytes, signed, &stepVal) || stepVal <= 0 {
-            stepVal = 1
-        }
+            var stepVal: Int64 = 1
+            if !cuvc_get_int(h, UInt8(CUVC_REQ_GET_RES.rawValue), unit, selector, bytes, signed, &stepVal) || stepVal <= 0 {
+                stepVal = 1
+            }
 
-        var defVal: Int64 = hasMin ? minVal : 0
-        _ = cuvc_get_int(h, UInt8(CUVC_REQ_GET_DEF.rawValue), unit, selector, bytes, signed, &defVal)
+            var defVal: Int64 = hasMin ? minVal : 0
+            _ = cuvc_get_int(h, UInt8(CUVC_REQ_GET_DEF.rawValue), unit, selector, bytes, signed, &defVal)
 
-        var curVal: Int64 = defVal
-        let hasCur = cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), unit, selector, bytes, signed, &curVal)
+            var curVal: Int64 = defVal
+            let hasCur = cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), unit, selector, bytes, signed, &curVal)
 
-        if !hasMin && !hasMax && !hasCur {
-            return NumericRangeControlState()
-        }
+            if !hasMin && !hasMax && !hasCur {
+                return NumericRangeControlState()
+            }
 
-        return NumericRangeControlState(
-            isSupported: true,
-            canSet: canSet,
-            minimum: Int(minVal),
-            maximum: Int(maxVal),
-            step: max(1, Int(stepVal)),
-            defaultValue: Int(defVal),
-            current: Int(curVal)
-        )
+            return NumericRangeControlState(
+                isSupported: true,
+                canSet: canSet,
+                minimum: Int(minVal),
+                maximum: Int(maxVal),
+                step: max(1, Int(stepVal)),
+                defaultValue: Int(defVal),
+                current: Int(curVal)
+            )
+        } ?? NumericRangeControlState()
     }
 
-    private func probePanTiltControl() -> (NumericRangeControlState, NumericRangeControlState) {
-        guard let h = handle else { return (NumericRangeControlState(), NumericRangeControlState()) }
-        let sel = UInt8(CUVC_CT_PANTILT_ABSOLUTE_CONTROL.rawValue)
-        var info: UInt8 = 0
-        guard cuvc_get_info(h, ctUnit, sel, &info), info != 0 else {
-            return (NumericRangeControlState(), NumericRangeControlState())
-        }
-        let canSet = (info & UInt8(CUVC_INFO_SUPPORTS_SET.rawValue)) != 0
+    private nonisolated static func probePanTiltControl(
+        handleBox: CUVCHandleBox,
+        ctUnit: UInt8
+    ) -> (NumericRangeControlState, NumericRangeControlState) {
+        handleBox.withHandle { h in
+            let sel = UInt8(CUVC_CT_PANTILT_ABSOLUTE_CONTROL.rawValue)
+            var info: UInt8 = 0
+            guard cuvc_get_info(h, ctUnit, sel, &info), info != 0 else {
+                return (NumericRangeControlState(), NumericRangeControlState())
+            }
+            let canSet = (info & UInt8(CUVC_INFO_SUPPORTS_SET.rawValue)) != 0
 
-        var minPan: Int32 = 0, minTilt: Int32 = 0
-        var maxPan: Int32 = 0, maxTilt: Int32 = 0
-        guard cuvc_get_pantilt(h, UInt8(CUVC_REQ_GET_MIN.rawValue), ctUnit, &minPan, &minTilt),
-              cuvc_get_pantilt(h, UInt8(CUVC_REQ_GET_MAX.rawValue), ctUnit, &maxPan, &maxTilt) else {
-            return (NumericRangeControlState(), NumericRangeControlState())
-        }
+            var minPan: Int32 = 0, minTilt: Int32 = 0
+            var maxPan: Int32 = 0, maxTilt: Int32 = 0
+            guard cuvc_get_pantilt(h, UInt8(CUVC_REQ_GET_MIN.rawValue), ctUnit, &minPan, &minTilt),
+                  cuvc_get_pantilt(h, UInt8(CUVC_REQ_GET_MAX.rawValue), ctUnit, &maxPan, &maxTilt) else {
+                return (NumericRangeControlState(), NumericRangeControlState())
+            }
 
-        var resPan: Int32 = 3600, resTilt: Int32 = 3600
-        if !cuvc_get_pantilt(h, UInt8(CUVC_REQ_GET_RES.rawValue), ctUnit, &resPan, &resTilt) {
-            resPan = 3600
-            resTilt = 3600
-        }
-        var defPan: Int32 = 0, defTilt: Int32 = 0
-        _ = cuvc_get_pantilt(h, UInt8(CUVC_REQ_GET_DEF.rawValue), ctUnit, &defPan, &defTilt)
+            var resPan: Int32 = 3600, resTilt: Int32 = 3600
+            if !cuvc_get_pantilt(h, UInt8(CUVC_REQ_GET_RES.rawValue), ctUnit, &resPan, &resTilt) {
+                resPan = 3600
+                resTilt = 3600
+            }
+            var defPan: Int32 = 0, defTilt: Int32 = 0
+            _ = cuvc_get_pantilt(h, UInt8(CUVC_REQ_GET_DEF.rawValue), ctUnit, &defPan, &defTilt)
 
-        var curPan: Int32 = defPan, curTilt: Int32 = defTilt
-        _ = cuvc_get_pantilt(h, UInt8(CUVC_REQ_GET_CUR.rawValue), ctUnit, &curPan, &curTilt)
+            var curPan: Int32 = defPan, curTilt: Int32 = defTilt
+            _ = cuvc_get_pantilt(h, UInt8(CUVC_REQ_GET_CUR.rawValue), ctUnit, &curPan, &curTilt)
 
-        let pan = NumericRangeControlState(
-            isSupported: true,
-            canSet: canSet,
-            minimum: Int(minPan),
-            maximum: Int(maxPan),
-            step: max(1, Int(resPan)),
-            defaultValue: Int(defPan),
-            current: Int(curPan)
-        )
-        let tilt = NumericRangeControlState(
-            isSupported: true,
-            canSet: canSet,
-            minimum: Int(minTilt),
-            maximum: Int(maxTilt),
-            step: max(1, Int(resTilt)),
-            defaultValue: Int(defTilt),
-            current: Int(curTilt)
-        )
-        return (pan, tilt)
+            let pan = NumericRangeControlState(
+                isSupported: true,
+                canSet: canSet,
+                minimum: Int(minPan),
+                maximum: Int(maxPan),
+                step: max(1, Int(resPan)),
+                defaultValue: Int(defPan),
+                current: Int(curPan)
+            )
+            let tilt = NumericRangeControlState(
+                isSupported: true,
+                canSet: canSet,
+                minimum: Int(minTilt),
+                maximum: Int(maxTilt),
+                step: max(1, Int(resTilt)),
+                defaultValue: Int(defTilt),
+                current: Int(curTilt)
+            )
+            return (pan, tilt)
+        } ?? (NumericRangeControlState(), NumericRangeControlState())
     }
 
     // MARK: - Direct Hardware Setters (Live Endpoint 0 Injection)
@@ -662,23 +1110,23 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     @discardableResult
     public func setAutoExposureMode(_ mode: AutoExposureMode) -> Bool {
         guard autoExposureMode.isSupported, autoExposureMode.isModeSupported(mode) else { return false }
-        let ok: Bool
-        if let h = handle {
-            ok = cuvc_set_int(h, ctUnit, UInt8(CUVC_CT_AE_MODE_CONTROL.rawValue), 1, false, Int64(mode.rawValue))
-        } else {
-            ok = true
-        }
+        let ct = ctUnit
+        let ok = handleBox.withHandle { h in
+            cuvc_set_int(h, ct, UInt8(CUVC_CT_AE_MODE_CONTROL.rawValue), 1, false, Int64(mode.rawValue))
+        } ?? true
         if ok {
+            localMutationCounter &+= 1
             autoExposureMode.current = mode
             lockedTargetSnapshot.autoExposureMode = mode.rawValue
             // Read back current exposure time so manual slider starts at exact live shutter value
-            var expCur: Int64 = 0
-            if let h = handle,
-               exposureTime.isSupported,
-               cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), ctUnit, UInt8(CUVC_CT_EXPOSURE_TIME_ABSOLUTE_CONTROL.rawValue), 4, false, &expCur) {
-                exposureTime.current = Int(expCur)
+            if exposureTime.isSupported,
+               let expCur = handleBox.withHandle({ h -> Int? in
+                   var val: Int64 = 0
+                   return cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), ct, UInt8(CUVC_CT_EXPOSURE_TIME_ABSOLUTE_CONTROL.rawValue), 4, false, &val) ? Int(val) : nil
+               }) ?? nil {
+                exposureTime.current = expCur
                 if mode.allowsManualExposureTime {
-                    lockedTargetSnapshot.exposureTime = Int(expCur)
+                    lockedTargetSnapshot.exposureTime = expCur
                 }
             }
         }
@@ -768,13 +1216,15 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         let ok = writeBool(enabled, state: &whiteBalanceAuto, unit: puUnit, selector: UInt8(CUVC_PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL.rawValue))
         if ok {
             lockedTargetSnapshot.whiteBalanceAuto = enabled
-            if let h = handle, whiteBalanceTemperature.isSupported {
-                var curKelvin: Int64 = 0
-                if cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), puUnit, UInt8(CUVC_PU_WHITE_BALANCE_TEMPERATURE_CONTROL.rawValue), 2, false, &curKelvin) {
-                    whiteBalanceTemperature.current = Int(curKelvin)
-                    if !enabled {
-                        lockedTargetSnapshot.whiteBalanceTemperature = Int(curKelvin)
-                    }
+            let pu = puUnit
+            if whiteBalanceTemperature.isSupported,
+               let curKelvin = handleBox.withHandle({ h -> Int? in
+                   var val: Int64 = 0
+                   return cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), pu, UInt8(CUVC_PU_WHITE_BALANCE_TEMPERATURE_CONTROL.rawValue), 2, false, &val) ? Int(val) : nil
+               }) ?? nil {
+                whiteBalanceTemperature.current = curKelvin
+                if !enabled {
+                    lockedTargetSnapshot.whiteBalanceTemperature = curKelvin
                 }
             }
         }
@@ -823,13 +1273,15 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         let ok = writeBool(enabled, state: &focusAuto, unit: ctUnit, selector: UInt8(CUVC_CT_FOCUS_AUTO_CONTROL.rawValue))
         if ok {
             lockedTargetSnapshot.focusAuto = enabled
-            if let h = handle, focusAbsolute.isSupported {
-                var curFocus: Int64 = 0
-                if cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), ctUnit, UInt8(CUVC_CT_FOCUS_ABSOLUTE_CONTROL.rawValue), 2, false, &curFocus) {
-                    focusAbsolute.current = Int(curFocus)
-                    if !enabled {
-                        lockedTargetSnapshot.focusAbsolute = Int(curFocus)
-                    }
+            let ct = ctUnit
+            if focusAbsolute.isSupported,
+               let curFocus = handleBox.withHandle({ h -> Int? in
+                   var val: Int64 = 0
+                   return cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), ct, UInt8(CUVC_CT_FOCUS_ABSOLUTE_CONTROL.rawValue), 2, false, &val) ? Int(val) : nil
+               }) ?? nil {
+                focusAbsolute.current = curFocus
+                if !enabled {
+                    lockedTargetSnapshot.focusAbsolute = curFocus
                 }
             }
         }
@@ -864,13 +1316,13 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     public func setPanAbsolute(_ value: Int) -> Bool {
         guard panAbsolute.isSupported, panAbsolute.canSet else { return false }
         let snappedPan = panAbsolute.clampedAndSnapped(value)
-        let ok: Bool
-        if let h = handle {
-            ok = cuvc_set_pantilt(h, ctUnit, Int32(snappedPan), Int32(tiltAbsolute.current))
-        } else {
-            ok = true
-        }
+        let ct = ctUnit
+        let curTilt = Int32(tiltAbsolute.current)
+        let ok = handleBox.withHandle { h in
+            cuvc_set_pantilt(h, ct, Int32(snappedPan), curTilt)
+        } ?? true
         if ok {
+            localMutationCounter &+= 1
             panAbsolute.current = snappedPan
             lockedTargetSnapshot.panAbsolute = snappedPan
         }
@@ -881,13 +1333,13 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     public func setTiltAbsolute(_ value: Int) -> Bool {
         guard tiltAbsolute.isSupported, tiltAbsolute.canSet else { return false }
         let snappedTilt = tiltAbsolute.clampedAndSnapped(value)
-        let ok: Bool
-        if let h = handle {
-            ok = cuvc_set_pantilt(h, ctUnit, Int32(panAbsolute.current), Int32(snappedTilt))
-        } else {
-            ok = true
-        }
+        let ct = ctUnit
+        let curPan = Int32(panAbsolute.current)
+        let ok = handleBox.withHandle { h in
+            cuvc_set_pantilt(h, ct, curPan, Int32(snappedTilt))
+        } ?? true
         if ok {
+            localMutationCounter &+= 1
             tiltAbsolute.current = snappedTilt
             lockedTargetSnapshot.tiltAbsolute = snappedTilt
         }
@@ -901,13 +1353,12 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         }
         let snappedPan = panAbsolute.isSupported ? panAbsolute.clampedAndSnapped(pan) : panAbsolute.current
         let snappedTilt = tiltAbsolute.isSupported ? tiltAbsolute.clampedAndSnapped(tilt) : tiltAbsolute.current
-        let ok: Bool
-        if let h = handle {
-            ok = cuvc_set_pantilt(h, ctUnit, Int32(snappedPan), Int32(snappedTilt))
-        } else {
-            ok = true
-        }
+        let ct = ctUnit
+        let ok = handleBox.withHandle { h in
+            cuvc_set_pantilt(h, ct, Int32(snappedPan), Int32(snappedTilt))
+        } ?? true
         if ok {
+            localMutationCounter &+= 1
             if panAbsolute.isSupported {
                 panAbsolute.current = snappedPan
                 lockedTargetSnapshot.panAbsolute = snappedPan
@@ -961,13 +1412,11 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     ) -> Bool {
         guard state.isSupported, state.canSet else { return false }
         let snapped = state.clampedAndSnapped(rawValue)
-        let ok: Bool
-        if let h = handle {
-            ok = cuvc_set_int(h, unit, selector, bytes, signed, Int64(snapped))
-        } else {
-            ok = true
-        }
+        let ok = handleBox.withHandle { h in
+            cuvc_set_int(h, unit, selector, bytes, signed, Int64(snapped))
+        } ?? true
         if ok {
+            localMutationCounter &+= 1
             state.current = snapped
         }
         return ok
@@ -980,13 +1429,11 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         selector: UInt8
     ) -> Bool {
         guard state.isSupported, state.canSet else { return false }
-        let ok: Bool
-        if let h = handle {
-            ok = cuvc_set_int(h, unit, selector, 1, false, value ? 1 : 0)
-        } else {
-            ok = true
-        }
+        let ok = handleBox.withHandle { h in
+            cuvc_set_int(h, unit, selector, 1, false, value ? 1 : 0)
+        } ?? true
         if ok {
+            localMutationCounter &+= 1
             state.current = value
         }
         return ok
@@ -1030,6 +1477,7 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     }
 
     public func applySnapshot(_ snapshot: CameraSettingsSnapshot) {
+        localMutationCounter &+= 1
         // If snapshot saves both a manual register AND an Auto mode ON, unlock temporarily to write manual shadow register cleanly
         if let exp = snapshot.exposureTime,
            let aeRaw = snapshot.autoExposureMode,
@@ -1125,6 +1573,7 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     }
 
     public func resetAllToHardwareDefaults() {
+        localMutationCounter &+= 1
         _ = resetStreamToDefault()
 
         // Set manual modes temporarily where needed so default manual registers can also be written cleanly,
@@ -1319,24 +1768,37 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     // MARK: - Vendor Extension Unit (XU) Probing & Control
 
     public func probeVendorControls() {
-        let profile = VendorProfileRegistry.matchingProfile(for: identity)
+        let (profile, controls) = Self.probeVendorControlsSnapshot(
+            handleBox: handleBox,
+            identity: identity,
+            isCancelled: { false }
+        )
         self.vendorProfile = profile
+        self.vendorControls = controls
+    }
+
+    private nonisolated static func probeVendorControlsSnapshot(
+        handleBox: CUVCHandleBox,
+        identity: CameraIdentity,
+        isCancelled: () -> Bool
+    ) -> (VendorProfile?, [VendorXUControlState]) {
+        let profile = VendorProfileRegistry.matchingProfile(for: identity)
         guard let profile else {
-            vendorControls = []
-            return
+            return (nil, [])
         }
 
         var results: [VendorXUControlState] = []
         for spec in profile.controls {
-            guard let unitID = resolveVendorUnitID(for: spec) else { continue }
-            if let state = probeSingleVendorControl(spec: spec, unitID: unitID) {
+            if isCancelled() || !handleBox.isOpen { return (profile, results) }
+            guard let unitID = resolveVendorUnitID(for: spec, identity: identity) else { continue }
+            if let state = probeSingleVendorControl(handleBox: handleBox, spec: spec, unitID: unitID) {
                 results.append(state)
             }
         }
-        vendorControls = results
+        return (profile, results)
     }
 
-    private func resolveVendorUnitID(for spec: VendorProfile.ControlSpec) -> UInt8? {
+    private nonisolated static func resolveVendorUnitID(for spec: VendorProfile.ControlSpec, identity: CameraIdentity) -> UInt8? {
         if let guid = spec.unitGUID?.lowercased(),
            let matched = identity.extensionUnits.first(where: { $0.guidString.lowercased() == guid }) {
             return matched.unitId
@@ -1349,52 +1811,57 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         return spec.unitID
     }
 
-    private func probeSingleVendorControl(spec: VendorProfile.ControlSpec, unitID: UInt8) -> VendorXUControlState? {
-        guard let h = handle else { return nil }
-        let len = UInt16(spec.length ?? defaultPayloadLength(for: spec.encoding))
-        guard len > 0 && len <= 64 else { return nil }
+    private nonisolated static func probeSingleVendorControl(
+        handleBox: CUVCHandleBox,
+        spec: VendorProfile.ControlSpec,
+        unitID: UInt8
+    ) -> VendorXUControlState? {
+        handleBox.withHandle { h -> VendorXUControlState? in
+            let len = UInt16(spec.length ?? defaultPayloadLength(for: spec.encoding))
+            guard len > 0 && len <= 64 else { return nil }
 
-        var curBuf = [UInt8](repeating: 0, count: Int(len))
-        var outAct: UInt16 = 0
-        let hasCur = cuvc_get_control_bytes(
-            h,
-            UInt8(CUVC_REQ_GET_CUR.rawValue),
-            unitID,
-            spec.selector,
-            &curBuf,
-            len,
-            &outAct
-        )
-        guard hasCur else { return nil }
+            var curBuf = [UInt8](repeating: 0, count: Int(len))
+            var outAct: UInt16 = 0
+            let hasCur = cuvc_get_control_bytes(
+                h,
+                UInt8(CUVC_REQ_GET_CUR.rawValue),
+                unitID,
+                spec.selector,
+                &curBuf,
+                len,
+                &outAct
+            )
+            guard hasCur else { return nil }
 
-        var defBuf = curBuf
-        _ = cuvc_get_control_bytes(
-            h,
-            UInt8(CUVC_REQ_GET_DEF.rawValue),
-            unitID,
-            spec.selector,
-            &defBuf,
-            len,
-            &outAct
-        )
+            var defBuf = curBuf
+            _ = cuvc_get_control_bytes(
+                h,
+                UInt8(CUVC_REQ_GET_DEF.rawValue),
+                unitID,
+                spec.selector,
+                &defBuf,
+                len,
+                &outAct
+            )
 
-        let curVal = decodeVendorValue(spec: spec, bytes: curBuf)
-        let defVal = spec.naturalDefault ?? decodeVendorValue(spec: spec, bytes: defBuf)
-        let minVal = spec.min ?? 0
-        let maxVal = spec.max ?? (spec.kind == .toggle ? 1 : max(1, curVal))
-        let stepVal = max(1, spec.step ?? 1)
+            let curVal = decodeVendorValue(spec: spec, bytes: curBuf)
+            let defVal = spec.naturalDefault ?? decodeVendorValue(spec: spec, bytes: defBuf)
+            let minVal = spec.min ?? 0
+            let maxVal = spec.max ?? (spec.kind == .toggle ? 1 : max(1, curVal))
+            let stepVal = max(1, spec.step ?? 1)
 
-        return VendorXUControlState(
-            spec: spec,
-            resolvedUnitID: unitID,
-            isSupported: true,
-            canSet: true,
-            minimum: minVal,
-            maximum: maxVal,
-            step: stepVal,
-            defaultValue: defVal,
-            current: curVal
-        )
+            return VendorXUControlState(
+                spec: spec,
+                resolvedUnitID: unitID,
+                isSupported: true,
+                canSet: true,
+                minimum: minVal,
+                maximum: maxVal,
+                step: stepVal,
+                defaultValue: defVal,
+                current: curVal
+            )
+        } ?? nil
     }
 
     @discardableResult
@@ -1406,39 +1873,41 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         guard state.isSupported, state.canSet else { return false }
         let clamped = min(max(value, state.minimum), state.maximum)
 
-        if let h = handle {
-            let spec = state.spec
-            let len = UInt16(spec.length ?? defaultPayloadLength(for: spec.encoding))
+        let spec = state.spec
+        let resolvedUnitID = state.resolvedUnitID
+        let ok = handleBox.withHandle { h -> Bool in
+            let len = UInt16(spec.length ?? Self.defaultPayloadLength(for: spec.encoding))
             var buf = [UInt8](repeating: 0, count: Int(len))
             var outAct: UInt16 = 0
             // Read current buffer first for bitfield / offset encodings
             _ = cuvc_get_control_bytes(
                 h,
                 UInt8(CUVC_REQ_GET_CUR.rawValue),
-                state.resolvedUnitID,
+                resolvedUnitID,
                 spec.selector,
                 &buf,
                 len,
                 &outAct
             )
-            encodeVendorValue(clamped, spec: spec, into: &buf)
-            guard cuvc_set_control_bytes(
+            Self.encodeVendorValue(clamped, spec: spec, into: &buf)
+            return cuvc_set_control_bytes(
                 h,
-                state.resolvedUnitID,
+                resolvedUnitID,
                 spec.selector,
                 &buf,
                 len
-            ) else {
-                return false
-            }
-        }
+            )
+        } ?? true
 
+        guard ok else { return false }
+
+        localMutationCounter &+= 1
         state.current = clamped
         vendorControls[idx] = state
         return true
     }
 
-    private func defaultPayloadLength(for encoding: VendorProfile.EncodingKind) -> Int {
+    private nonisolated static func defaultPayloadLength(for encoding: VendorProfile.EncodingKind) -> Int {
         switch encoding {
         case .u8: return 1
         case .u16le, .i16le, .bitInU16le: return 2
@@ -1447,7 +1916,7 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         }
     }
 
-    private func decodeVendorValue(spec: VendorProfile.ControlSpec, bytes: [UInt8]) -> Int {
+    private nonisolated static func decodeVendorValue(spec: VendorProfile.ControlSpec, bytes: [UInt8]) -> Int {
         switch spec.encoding {
         case .u8:
             return bytes.first.map(Int.init) ?? 0
@@ -1474,7 +1943,7 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         }
     }
 
-    private func encodeVendorValue(_ value: Int, spec: VendorProfile.ControlSpec, into bytes: inout [UInt8]) {
+    private nonisolated static func encodeVendorValue(_ value: Int, spec: VendorProfile.ControlSpec, into bytes: inout [UInt8]) {
         switch spec.encoding {
         case .u8:
             if !bytes.isEmpty { bytes[0] = UInt8(clamping: value) }
@@ -1518,7 +1987,7 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     /// (for instance when Zoom/Teams/Photo Booth resets camera registers on stream start).
     @discardableResult
     public func enforceLockedSnapshotIfDrifted() -> Int {
-        guard handle != nil else { return 0 }
+        guard handleBox.isOpen else { return 0 }
         let target = lockedTargetSnapshot
         refreshAllFromHardware(syncLockedTarget: false)
 

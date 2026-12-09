@@ -4,7 +4,10 @@ import SwiftUI
 import UVCCore
 
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
+    /// Skips redundant USB hardware reads when the popover or panel reopens within this window.
+    public static let popoverRefreshMaxAge: TimeInterval = 3.0
+
     public let cameraManager = CameraManager()
 
     private var statusItem: NSStatusItem?
@@ -15,6 +18,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private let hotkeys = GlobalHotkeys()
     private var managerObserver: AnyCancellable?
     private var popoverRefreshGeneration: UInt64 = 0
+    private var popoverRefreshTask: Task<Void, Never>?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -57,6 +61,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        popoverRefreshGeneration &+= 1
+        popoverRefreshTask?.cancel()
+        popoverRefreshTask = nil
         if let monitor = outsideClickMonitor {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil
@@ -83,6 +90,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func setupPopover() {
         popover.behavior = .transient
         popover.animates = false
+        popover.delegate = self
         let rootView = MenuBarPopoverView(manager: cameraManager) { [weak self] selectedTab in
             self?.openSettingsPanel(tab: selectedTab)
         }
@@ -104,28 +112,43 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         } else {
             popoverRefreshGeneration &+= 1
             let generation = popoverRefreshGeneration
-            cameraManager.isRefreshingSelectedCamera = cameraManager.selectedCamera != nil
+            popoverRefreshTask?.cancel()
+            popoverRefreshTask = nil
+
+            let selectedCamera = cameraManager.selectedCamera
+            let needsRefresh = selectedCamera.map { !$0.isHardwareStateFresh(within: Self.popoverRefreshMaxAge) } ?? false
+            cameraManager.isRefreshingSelectedCamera = needsRefresh
+
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
+
+            if needsRefresh, let camera = selectedCamera {
+                popoverRefreshTask = Task { @MainActor [weak self, weak camera] in
+                    await Task.yield()
+                    guard let self, let camera, !Task.isCancelled else { return }
                     guard self.popoverRefreshGeneration == generation, self.popover.isShown else {
                         if self.popoverRefreshGeneration == generation {
                             self.cameraManager.isRefreshingSelectedCamera = false
+                            self.popoverRefreshTask = nil
                         }
                         return
                     }
-                    self.cameraManager.selectedCamera?.refreshAllFromHardware(syncLockedTarget: false)
+                    await camera.refreshAllFromHardwareAsync(syncLockedTarget: false)
+                    guard !Task.isCancelled, self.popoverRefreshGeneration == generation else { return }
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
                             guard let self, self.popoverRefreshGeneration == generation else { return }
                             self.cameraManager.isRefreshingSelectedCamera = false
+                            self.popoverRefreshTask = nil
                         }
                     }
                 }
             }
 
+            if let monitor = outsideClickMonitor {
+                NSEvent.removeMonitor(monitor)
+                outsideClickMonitor = nil
+            }
             outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
                 Task { @MainActor in
                     self?.closePopover()
@@ -251,7 +274,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func closePopover() {
         popoverRefreshGeneration &+= 1
+        popoverRefreshTask?.cancel()
+        popoverRefreshTask = nil
         popover.performClose(nil)
+        cameraManager.isRefreshingSelectedCamera = false
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+    }
+
+    public func popoverDidClose(_ notification: Notification) {
+        popoverRefreshGeneration &+= 1
+        popoverRefreshTask?.cancel()
+        popoverRefreshTask = nil
         cameraManager.isRefreshingSelectedCamera = false
         if let monitor = outsideClickMonitor {
             NSEvent.removeMonitor(monitor)
@@ -264,7 +300,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     public func openSettingsPanel(tab: SettingsPanelTab) {
         closePopover()
         cameraManager.activePanelTab = tab
-        cameraManager.selectedCamera?.refreshAllFromHardware(syncLockedTarget: false)
+        if let camera = cameraManager.selectedCamera,
+           !camera.isHardwareStateFresh(within: Self.popoverRefreshMaxAge) {
+            Task { @MainActor [weak camera] in
+                await camera?.refreshAllFromHardwareAsync(syncLockedTarget: false)
+            }
+        }
 
         // Promote to independent regular macOS app while the standalone window is open
         NSApp.setActivationPolicy(.regular)

@@ -48,8 +48,8 @@ public final class CameraManager: ObservableObject {
     }
 
     @Published public var activePanelTab: SettingsPanelTab = .basic
-    /// True while the menu bar popover has hidden its controls for an in-progress hardware read.
-    /// Cached values are not shown or editable. Cleared after the read, on a later main-queue turn.
+    /// True while the menu bar popover has hidden its controls for an in-progress background hardware read.
+    /// Cached values are not shown or editable during a stale refresh. Cleared after the read, on a later main-queue turn.
     @Published public var isRefreshingSelectedCamera: Bool = false
     @Published public var selectedPresetSelection: String = CameraManager.cameraDefaultPresetSentinel
     @Published public private(set) var presetsForSelectedCamera: [CameraPreset] = []
