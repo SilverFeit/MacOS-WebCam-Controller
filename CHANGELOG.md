@@ -4,6 +4,18 @@ All notable changes to **MacOS WebCam Controller** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-09
+
+### Changed
+- **Instant, Non-Blocking Menu Bar Popover Open**: Disables popover fade-in animation (`popover.animates = false`), opens the popover immediately before reading USB registers, and moves `refreshAllFromHardware` off the main thread onto a dedicated serial I/O queue (`UVCCameraDevice.refreshAllFromHardwareAsync`) with thread-safe handle locking, cooperative cancellation on close, and concurrent write protection so the UI never freezes during reads (PR #2 by `@aik099` + follow-ups).
+- **Recent-Read Freshness Skip (`3.0s`)**: Tracks `lastHardwareRefreshAt` per camera (`isHardwareStateFresh(within:)`) so quickly reopening the Menu Bar popover or Webcam Settings Panel skips redundant USB reads and avoids flashing `"Reading camera…"`.
+- **Full-Popover Loading State & Deferred Click Unlock**: Hides and disables the entire 414pt popover body (header, controls, preset footer, and version bar) behind `"Reading camera…"` without jumping height, defers clearing `isRefreshingSelectedCamera` to the next main-queue turn so queued clicks cannot hit sliders, and cleans up via `NSPopoverDelegate` on transient/Escape close.
+- **Expanded Test Suite (`24` tests)**: Hardened live startup-preset Test 20 and added offline startup-preset policy Test 21, refresh-flag notification Test 22, freshness-window expiration Test 23, and live off-main-thread async refresh/cancellation/write-safety Test 24.
+
+### Fixed
+- **`webcamctl` & `--dump-hardware` No Longer Overwrite Camera Settings with Startup Presets**: `CameraManager.init` adds `applyStartupPresets: Bool? = nil` defaulting to `enableHotplugWatcher`, so one-shot CLI commands (`get`, `set`, etc.) and hardware dumps leave live registers untouched while the Menu Bar app still applies `Load at Start` presets on connect (PR #1 by `@aik099`).
+- **GitHub Actions CI & Release Workflows**: Migrated from retired `macos-14` runners to `macos-15`.
+
 ## [1.2.0] - 2026-11-06
 
 ### Added

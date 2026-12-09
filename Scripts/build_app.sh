@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="${0:A:h}"
 PACKAGE_DIR="${SCRIPT_DIR:h}"
-VERSION="$(tr -d '[:space:]' < "${PACKAGE_DIR}/VERSION" 2>/dev/null || echo "1.2.0")"
+VERSION="$(tr -d '[:space:]' < "${PACKAGE_DIR}/VERSION" 2>/dev/null || echo "1.2.1")"
 APP_NAME="WebCam Controller"
 STAGE_BUNDLE="/tmp/${APP_NAME}.app"
 APP_BUNDLE="${PACKAGE_DIR}/dist/${APP_NAME}.app"
