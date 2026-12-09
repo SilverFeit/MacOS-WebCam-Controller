@@ -14,6 +14,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var streamOverlayController: StreamOverlayController?
     private let hotkeys = GlobalHotkeys()
     private var managerObserver: AnyCancellable?
+    private var popoverRefreshGeneration: UInt64 = 0
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -101,15 +102,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if popover.isShown {
             closePopover()
         } else {
-            // Show cached values at once; the hardware read blocks the main thread for a moment.
+            popoverRefreshGeneration &+= 1
+            let generation = popoverRefreshGeneration
             cameraManager.isRefreshingSelectedCamera = cameraManager.selectedCamera != nil
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    guard self.popoverRefreshGeneration == generation, self.popover.isShown else {
+                        if self.popoverRefreshGeneration == generation {
+                            self.cameraManager.isRefreshingSelectedCamera = false
+                        }
+                        return
+                    }
                     self.cameraManager.selectedCamera?.refreshAllFromHardware(syncLockedTarget: false)
-                    self.cameraManager.isRefreshingSelectedCamera = false
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self, self.popoverRefreshGeneration == generation else { return }
+                            self.cameraManager.isRefreshingSelectedCamera = false
+                        }
+                    }
                 }
             }
 
@@ -237,7 +250,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     private func closePopover() {
+        popoverRefreshGeneration &+= 1
         popover.performClose(nil)
+        cameraManager.isRefreshingSelectedCamera = false
         if let monitor = outsideClickMonitor {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil

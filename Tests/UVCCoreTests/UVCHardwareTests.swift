@@ -829,6 +829,40 @@ struct UVCHardwareTestSuite {
             }
         }
 
+        runTest("22. Selected Camera Refresh Loading Flag Lifecycle & Change Notifications") {
+            let suiteName = "com.webcamcontroller.refreshflag.\(UUID().uuidString)"
+            let testDefaults = UserDefaults(suiteName: suiteName)!
+            defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+            let manager = CameraManager(
+                defaults: testDefaults,
+                enableHotplugWatcher: false,
+                enableBackgroundMonitors: false
+            )
+            defer { manager.shutdown() }
+
+            try expectEqual(manager.isRefreshingSelectedCamera, false, "Refresh flag defaults to false")
+
+            var changeNotifications = 0
+            let cancellable = manager.objectWillChange.sink { _ in
+                changeNotifications += 1
+            }
+            defer { cancellable.cancel() }
+
+            manager.isRefreshingSelectedCamera = true
+            try expectEqual(manager.isRefreshingSelectedCamera, true, "Refresh flag updates to true")
+            manager.isRefreshingSelectedCamera = false
+            try expectEqual(manager.isRefreshingSelectedCamera, false, "Refresh flag updates back to false")
+            try expect(changeNotifications >= 2, "Publishing refresh flag emits objectWillChange notifications")
+
+            manager.loadDocumentationShowcaseCamera()
+            try expectEqual(manager.isRefreshingSelectedCamera, false, "Loading showcase camera keeps refresh flag false")
+
+            manager.isRefreshingSelectedCamera = true
+            manager.shutdown()
+            try expectEqual(manager.isRefreshingSelectedCamera, false, "shutdown() clears refresh flag")
+        }
+
         print("---------------------------------------------------------------")
         print(" Summary: \(passed) passed, \(skipped) skipped, \(failed) failed")
         print("===============================================================")

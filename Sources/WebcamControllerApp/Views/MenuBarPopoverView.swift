@@ -158,16 +158,6 @@ public struct MenuBarPopoverView: View {
                     .padding(.trailing, 2)
                 }
                 .frame(maxHeight: 435)
-                // Hidden, not removed, so the popover keeps its size while the camera is read.
-                .opacity(manager.isRefreshingSelectedCamera ? 0 : 1)
-                .disabled(manager.isRefreshingSelectedCamera)
-                .overlay {
-                    if manager.isRefreshingSelectedCamera {
-                        Text("Reading camera…")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
 
                 Divider()
 
@@ -248,5 +238,15 @@ public struct MenuBarPopoverView: View {
         }
         .padding(12)
         .frame(width: 414)
+        // Hidden, not removed, so the popover keeps its size while the camera is read.
+        .opacity(manager.isRefreshingSelectedCamera ? 0 : 1)
+        .disabled(manager.isRefreshingSelectedCamera)
+        .overlay {
+            if manager.isRefreshingSelectedCamera {
+                Text("Reading camera…")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
