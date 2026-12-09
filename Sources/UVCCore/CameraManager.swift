@@ -163,7 +163,7 @@ public final class CameraManager: ObservableObject {
     private var slowModeFixAttemptsInSession: Int = 0
     private var everSeenCallAppsInSession: [String] = []
     private let backgroundMonitorsEnabled: Bool
-    private let startupPresetsEnabled: Bool
+    public let startupPresetsEnabled: Bool
 
     private enum Keys {
         static let configuredCameraID = "com.webcamcontroller.configuredCameraID"
@@ -369,19 +369,7 @@ public final class CameraManager: ObservableObject {
         }
 
         // Apply startup presets to newly connected cameras if enabled
-        if startupPresetsEnabled && autoLoadPresetOnConnect && isConfigurationEnabled {
-            for cam in cameras where !appliedStartupForRuntimeIDs.contains(cam.identity.runtimeID) {
-                appliedStartupForRuntimeIDs.insert(cam.identity.runtimeID)
-                if let startup = presetStore.startupPreset(for: cam.identity) {
-                    cam.applySnapshot(startup.snapshot)
-                    if cam.identity.runtimeID == selectedCamera?.identity.runtimeID {
-                        selectedPresetSelection = startup.id.uuidString
-                    }
-                    statusMessage = "Loaded startup preset '\(startup.name)'"
-                    DiagnosticsLogger.note("Applied startup preset '\(startup.name)' to \(cam.identity.productName)")
-                }
-            }
-        }
+        applyStartupPresetsIfNeeded()
 
         if let active = selectedCamera {
             if statusMessage.isEmpty {
@@ -389,6 +377,21 @@ public final class CameraManager: ObservableObject {
             }
         } else {
             statusMessage = "No USB UVC camera detected"
+        }
+    }
+
+    public func applyStartupPresetsIfNeeded() {
+        guard startupPresetsEnabled && autoLoadPresetOnConnect && isConfigurationEnabled else { return }
+        for cam in cameras where !appliedStartupForRuntimeIDs.contains(cam.identity.runtimeID) {
+            appliedStartupForRuntimeIDs.insert(cam.identity.runtimeID)
+            if let startup = presetStore.startupPreset(for: cam.identity) {
+                cam.applySnapshot(startup.snapshot)
+                if cam.identity.runtimeID == selectedCamera?.identity.runtimeID {
+                    selectedPresetSelection = startup.id.uuidString
+                }
+                statusMessage = "Loaded startup preset '\(startup.name)'"
+                DiagnosticsLogger.note("Applied startup preset '\(startup.name)' to \(cam.identity.productName)")
+            }
         }
     }
 

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import CUVCHardware
 import UVCCore
@@ -666,35 +667,166 @@ struct UVCHardwareTestSuite {
             let testDefaults = UserDefaults(suiteName: suiteName)!
             defer { testDefaults.removePersistentDomain(forName: suiteName) }
 
-            let manager = CameraManager(defaults: testDefaults, enableHotplugWatcher: false)
-            defer { manager.shutdown() }
-
-            guard let camera = manager.selectedCamera else {
+            let setup = CameraManager(
+                defaults: testDefaults,
+                enableHotplugWatcher: false,
+                enableBackgroundMonitors: false
+            )
+            guard let setupCamera = setup.selectedCamera else {
+                setup.shutdown()
                 throw TestSkipped(reason: "no physical USB UVC camera attached")
             }
-            let originalSnapshot = camera.captureSnapshot()
-            defer { camera.applySnapshot(originalSnapshot) }
-
-            let original = camera.brightness.current
-            let presetBrightness = (original + 12 <= camera.brightness.maximum) ? (original + 12) : (original - 12)
-            manager.presetStore.upsertPreset(
+            let originalSnapshot = setupCamera.captureSnapshot()
+            let original = setupCamera.brightness.current
+            let presetBrightness = (original + 12 <= setupCamera.brightness.maximum)
+                ? (original + 12)
+                : (original - 12)
+            setup.presetStore.upsertPreset(
                 name: "Startup",
-                for: camera.identity,
+                for: setupCamera.identity,
                 snapshot: CameraSettingsSnapshot(brightness: presetBrightness),
                 loadAtStart: true
             )
+            setup.shutdown()
 
-            // A) Constructed like webcamctl: sees the camera as newly connected, must leave it alone
-            let toolManager = CameraManager(defaults: testDefaults, enableHotplugWatcher: false)
-            defer { toolManager.shutdown() }
-            camera.refreshAllFromHardware()
-            try expectEqual(camera.brightness.current, original, "Startup preset not applied by a one-shot tool")
+            defer {
+                let restore = CameraManager(
+                    defaults: testDefaults,
+                    enableHotplugWatcher: false,
+                    enableBackgroundMonitors: false,
+                    applyStartupPresets: false
+                )
+                restore.selectedCamera?.applySnapshot(originalSnapshot)
+                restore.shutdown()
+            }
 
-            // B) Opted in (the app's default): startup preset applied on connect
-            let appManager = CameraManager(defaults: testDefaults, enableHotplugWatcher: false, applyStartupPresets: true)
-            defer { appManager.shutdown() }
-            camera.refreshAllFromHardware()
-            try expectEqual(camera.brightness.current, presetBrightness, "Startup preset applied when enabled")
+            do {
+                let toolManager = CameraManager(
+                    defaults: testDefaults,
+                    enableHotplugWatcher: false,
+                    enableBackgroundMonitors: false
+                )
+                defer { toolManager.shutdown() }
+                guard let toolCamera = toolManager.selectedCamera else {
+                    throw TestSkipped(reason: "no physical USB UVC camera attached")
+                }
+                toolCamera.refreshAllFromHardware()
+                try expectEqual(toolCamera.brightness.current, original, "Startup preset not applied by a one-shot tool")
+            }
+
+            do {
+                let appManager = CameraManager(
+                    defaults: testDefaults,
+                    enableHotplugWatcher: false,
+                    enableBackgroundMonitors: false,
+                    applyStartupPresets: true
+                )
+                defer { appManager.shutdown() }
+                guard let appCamera = appManager.selectedCamera else {
+                    throw TestSkipped(reason: "no physical USB UVC camera attached")
+                }
+                appCamera.refreshAllFromHardware()
+                try expectEqual(appCamera.brightness.current, presetBrightness, "Startup preset applied when enabled")
+            }
+        }
+
+        runTest("21. Startup Preset Gating Policy & Offline Application Matrix") {
+            let suiteName = "com.webcamcontroller.startuppolicy.\(UUID().uuidString)"
+            let testDefaults = UserDefaults(suiteName: suiteName)!
+            defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+            let policyCases: [(hotplug: Bool, apply: Bool?, expected: Bool, label: String)] = [
+                (false, nil, false, "CLI/dump default (hotplug off, apply nil)"),
+                (false, false, false, "Explicit off (hotplug off, apply false)"),
+                (false, true, true, "Explicit opt-in (hotplug off, apply true)"),
+                (true, nil, true, "App default (hotplug on, apply nil)"),
+                (true, false, false, "Explicit opt-out (hotplug on, apply false)")
+            ]
+            for c in policyCases {
+                let mgr = CameraManager(
+                    defaults: testDefaults,
+                    enableHotplugWatcher: c.hotplug,
+                    enableBackgroundMonitors: false,
+                    applyStartupPresets: c.apply
+                )
+                defer { mgr.shutdown() }
+                try expectEqual(mgr.startupPresetsEnabled, c.expected, c.label)
+            }
+
+            let showcaseIdentity = UVCCameraDevice.makeDocumentationShowcaseDevice().identity
+            let savedPreset = PresetStore(defaults: testDefaults).upsertPreset(
+                name: "Startup",
+                for: showcaseIdentity,
+                snapshot: CameraSettingsSnapshot(brightness: 25),
+                loadAtStart: true
+            )
+
+            // A) One-shot tool (hotplug off, default applyStartupPresets): must not apply startup preset
+            do {
+                let toolManager = CameraManager(
+                    defaults: testDefaults,
+                    enableHotplugWatcher: false,
+                    enableBackgroundMonitors: false
+                )
+                defer { toolManager.shutdown() }
+                toolManager.loadDocumentationShowcaseCamera()
+                let initialBrightness = toolManager.selectedCamera!.brightness.current
+                toolManager.applyStartupPresetsIfNeeded()
+                try expectEqual(toolManager.selectedCamera?.brightness.current, initialBrightness, "One-shot tool leaves brightness unchanged")
+                try expectEqual(toolManager.selectedPresetSelection, CameraManager.cameraDefaultPresetSentinel, "One-shot tool leaves preset selection unchanged")
+            }
+
+            // B & C) Opted in: applies startup preset once per runtimeID, and is idempotent on repeat
+            do {
+                let appManager = CameraManager(
+                    defaults: testDefaults,
+                    enableHotplugWatcher: false,
+                    enableBackgroundMonitors: false,
+                    applyStartupPresets: true
+                )
+                defer { appManager.shutdown() }
+                appManager.loadDocumentationShowcaseCamera()
+                appManager.applyStartupPresetsIfNeeded()
+                try expectEqual(appManager.selectedCamera?.brightness.current, 25, "Startup preset applied when enabled")
+                try expectEqual(appManager.selectedPresetSelection, savedPreset.id.uuidString, "Selected preset updated to startup preset")
+                try expect(appManager.statusMessage.contains("Startup"), "Status message mentions loaded startup preset")
+
+                _ = appManager.selectedCamera?.setBrightness(18)
+                appManager.applyStartupPresetsIfNeeded()
+                try expectEqual(appManager.selectedCamera?.brightness.current, 18, "Startup preset applies only once per runtimeID")
+            }
+
+            // D) autoLoadPresetOnConnect == false skips startup preset even when startupPresetsEnabled is true
+            do {
+                let disabledAutoManager = CameraManager(
+                    defaults: testDefaults,
+                    enableHotplugWatcher: false,
+                    enableBackgroundMonitors: false,
+                    applyStartupPresets: true
+                )
+                defer { disabledAutoManager.shutdown() }
+                disabledAutoManager.autoLoadPresetOnConnect = false
+                disabledAutoManager.loadDocumentationShowcaseCamera()
+                let initialBrightness = disabledAutoManager.selectedCamera!.brightness.current
+                disabledAutoManager.applyStartupPresetsIfNeeded()
+                try expectEqual(disabledAutoManager.selectedCamera?.brightness.current, initialBrightness, "autoLoadPresetOnConnect=false skips startup preset")
+            }
+
+            // E) isConfigurationEnabled == false skips startup preset even when startupPresetsEnabled is true
+            do {
+                let disabledConfigManager = CameraManager(
+                    defaults: testDefaults,
+                    enableHotplugWatcher: false,
+                    enableBackgroundMonitors: false,
+                    applyStartupPresets: true
+                )
+                defer { disabledConfigManager.shutdown() }
+                disabledConfigManager.setConfigurationEnabled(false)
+                disabledConfigManager.loadDocumentationShowcaseCamera()
+                let initialBrightness = disabledConfigManager.selectedCamera!.brightness.current
+                disabledConfigManager.applyStartupPresetsIfNeeded()
+                try expectEqual(disabledConfigManager.selectedCamera?.brightness.current, initialBrightness, "isConfigurationEnabled=false skips startup preset")
+            }
         }
 
         print("---------------------------------------------------------------")
