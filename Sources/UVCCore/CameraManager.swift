@@ -48,6 +48,8 @@ public final class CameraManager: ObservableObject {
     }
 
     @Published public var activePanelTab: SettingsPanelTab = .basic
+    /// True while the menu bar popover shows cached values and re-reads the selected camera.
+    @Published public var isRefreshingSelectedCamera: Bool = false
     @Published public var selectedPresetSelection: String = CameraManager.cameraDefaultPresetSentinel
     @Published public private(set) var presetsForSelectedCamera: [CameraPreset] = []
 

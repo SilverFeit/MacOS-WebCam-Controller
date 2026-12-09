@@ -81,7 +81,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private func setupPopover() {
         popover.behavior = .transient
-        popover.animates = true
+        popover.animates = false
         let rootView = MenuBarPopoverView(manager: cameraManager) { [weak self] selectedTab in
             self?.openSettingsPanel(tab: selectedTab)
         }
@@ -101,9 +101,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
         if popover.isShown {
             closePopover()
         } else {
-            cameraManager.selectedCamera?.refreshAllFromHardware(syncLockedTarget: false)
+            // Show cached values at once; the hardware read blocks the main thread for a moment.
+            cameraManager.isRefreshingSelectedCamera = cameraManager.selectedCamera != nil
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.cameraManager.selectedCamera?.refreshAllFromHardware(syncLockedTarget: false)
+                    self.cameraManager.isRefreshingSelectedCamera = false
+                }
+            }
 
             outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
                 Task { @MainActor in
