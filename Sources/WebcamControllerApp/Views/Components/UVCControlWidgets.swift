@@ -164,6 +164,26 @@ public struct RollbackIconButton: View {
     }
 }
 
+// MARK: - Hover Highlight (Clickable Labels & Range Icons)
+
+private struct HoverHighlight: ViewModifier {
+    let isEnabled: Bool
+    let isOn: Bool
+    // State created directly: the @State attribute is a macro that only builds with Xcode installed
+    private let isHovering = State(initialValue: false)
+
+    func body(content: Content) -> some View {
+        content
+            .contentShape(Rectangle())
+            .background {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color.primary.opacity(isOn ? 0.17 : (isHovering.wrappedValue && isEnabled ? 0.055 : 0)))
+                    .padding(-2)
+            }
+            .onHover { isHovering.wrappedValue = $0 }
+    }
+}
+
 // MARK: - Classic Panel Slider Row (Matches Uploaded Screenshot + Rollback Icon & Live Numeric Readout)
 
 public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
@@ -173,17 +193,32 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
     let isLockedByAuto: Bool
     let logarithmicScale: Bool
     let formattedValue: String?
+    let fieldScale: Int
     let leftIcon: LeftIcon
     let rightIcon: RightIcon
     let onChange: (Int) -> Void
 
+    // Per-control slider/number mode, shared by popover and window, kept across launches
+    @AppStorage private var isNumberMode: Bool
+    private let draftState = State(initialValue: "")
+    private let fieldFocus = FocusState<Bool>()
+
+    private var draft: String {
+        get { draftState.wrappedValue }
+        nonmutating set { draftState.wrappedValue = newValue }
+    }
+
+    private var isFieldFocused: Bool { fieldFocus.wrappedValue }
+
     public init(
         label: String,
         labelWidth: CGFloat = 104,
+        controlID: String,
         state: NumericRangeControlState,
         isLockedByAuto: Bool = false,
         logarithmicScale: Bool = false,
         formattedValue: String? = nil,
+        fieldScale: Int = 1,
         @ViewBuilder leftIcon: () -> LeftIcon,
         @ViewBuilder rightIcon: () -> RightIcon,
         onChange: @escaping (Int) -> Void
@@ -194,9 +229,12 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
         self.isLockedByAuto = isLockedByAuto
         self.logarithmicScale = logarithmicScale
         self.formattedValue = formattedValue
+        self.fieldScale = max(1, fieldScale)
         self.leftIcon = leftIcon()
         self.rightIcon = rightIcon()
         self.onChange = onChange
+        // Keyed by the stable control ID (as in webcamctl), not the label, so renames and translations keep it
+        self._isNumberMode = AppStorage(wrappedValue: false, "numberMode.\(controlID)")
     }
 
     private var isInteractive: Bool {
@@ -235,6 +273,82 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
         )
     }
 
+    // Range icons: one step, or ×2 / ÷2 on a logarithmic slider (exposure)
+    private func nudge(up: Bool) {
+        guard isInteractive else { return }
+        let next: Int
+        if useLogStops {
+            next = up ? state.current * 2 : Int((Double(state.current) / 2).rounded())
+        } else {
+            next = state.current + (up ? state.step : -state.step)
+        }
+        onChange(state.clampedAndSnapped(next))
+    }
+
+    // Field units: raw value / fieldScale (e.g. arcseconds shown as degrees)
+    private func fieldText(_ raw: Int) -> String {
+        Int((Double(raw) / Double(fieldScale)).rounded()).formatted()
+    }
+
+    private func commitDraft() {
+        // Untouched text must not write: a rounded display value would change the camera
+        guard draft != fieldText(state.current) else { return }
+        // Accepts thousands separators ("4,500", "4 500"); invalid input shows the camera's value again
+        let digits = draft.filter { $0.isNumber || $0 == "-" }
+        if isInteractive, let typed = Int(digits) {
+            let value = state.clampedAndSnapped(typed * fieldScale)
+            if value != state.current { onChange(value) }
+            draft = fieldText(value)
+        } else {
+            draft = fieldText(state.current)
+        }
+    }
+
+    private func toggleNumberMode() {
+        guard state.isSupported else { return }
+        if isNumberMode { commitDraft() }
+        isNumberMode.toggle()
+    }
+
+    private func rangeIcon<Icon: View>(_ icon: Icon, up: Bool) -> some View {
+        icon
+            .frame(width: 16, height: 16)
+            .opacity(isInteractive ? 0.9 : 0.35)
+            .modifier(HoverHighlight(isEnabled: isInteractive, isOn: false))
+            .onTapGesture { nudge(up: up) }
+            .help(isInteractive ? (useLogStops ? (up ? "Double" : "Halve") : (up ? "+" : "−") + fieldText(state.step)) : "")
+    }
+
+    private var numberEntry: some View {
+        // Field centred on the slider area (not between min/max), so fields align across rows
+        ZStack {
+            HStack {
+                Text(fieldText(state.minimum))
+                Spacer()
+                Text(fieldText(state.maximum))
+            }
+            TextField("", text: draftState.projectedValue)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 58)
+                .focused(fieldFocus.projectedValue)
+                .disabled(!isInteractive)
+                .onSubmit(commitDraft)
+                .onExitCommand { draft = fieldText(state.current) }
+                .onChange(of: isFieldFocused) { _, focused in
+                    if !focused { commitDraft() }
+                }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(isInteractive ? Color.primary : Color.secondary)
+        .onAppear { draft = fieldText(state.current) }
+        // Also while focused: otherwise ↺ or an icon step would be undone by the old text when the field loses focus
+        .onChange(of: state.current) { _, newValue in
+            draft = fieldText(newValue)
+        }
+    }
+
     public var body: some View {
         HStack(spacing: 6) {
             if !label.isEmpty {
@@ -243,24 +357,25 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
                     .foregroundStyle(state.isSupported ? Color.primary : Color.secondary.opacity(0.4))
                     .frame(width: labelWidth, alignment: .trailing)
                     .lineLimit(1)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        if isInteractive { onChange(state.defaultValue) }
-                    }
-                    .help(isInteractive ? "Double-click to reset \(label) to default" : "")
+                    .padding(.horizontal, 4)
+                    .modifier(HoverHighlight(isEnabled: state.isSupported, isOn: isNumberMode && state.isSupported))
+                    .onTapGesture(perform: toggleNumberMode)
+                    .help(state.isSupported ? (isNumberMode ? "Click to show the slider" : "Click to type a value") : "")
             }
 
-            leftIcon
-                .frame(width: 16, height: 16)
-                .opacity(isInteractive ? 0.9 : 0.35)
+            rangeIcon(leftIcon, up: false)
 
+            // Number entry overlays the hidden slider, so switching modes keeps the row height
             Slider(value: sliderBinding, in: sliderMin...sliderMax)
                 .controlSize(.small)
                 .disabled(!isInteractive)
+                .opacity(isNumberMode && state.isSupported ? 0 : 1)
+                .allowsHitTesting(!(isNumberMode && state.isSupported))
+                .overlay {
+                    if isNumberMode && state.isSupported { numberEntry }
+                }
 
-            rightIcon
-                .frame(width: 16, height: 16)
-                .opacity(isInteractive ? 0.9 : 0.35)
+            rangeIcon(rightIcon, up: true)
 
             RollbackIconButton(
                 isEnabled: isInteractive,
