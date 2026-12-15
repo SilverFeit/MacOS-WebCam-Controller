@@ -259,7 +259,7 @@ Enable **WebSocket Server for Remote Camera Control** in `Preferences` (or from 
 - `Preferences → Copy Camera Report` (or `webcamctl report`) copies your camera's identity, descriptor units, supported controls and video modes and opens a GitHub issue to paste it into.
 - `Preferences → Presets: Export… / Import…` move presets between Macs as JSON.
 - A **USB 3 camera linked at USB 2 speed** shows a warning in the panel, since a USB 2 port, hub or cable caps resolution and frame rate.
-- Double-click a slider's label to reset it to the camera default.
+- Click a slider's label to type an exact value (click again for the slider); its range icons step the value (`×2`/`÷2` for exposure), and `↺` resets it to the camera default.
 - All Endpoint 0 control transfers are serialized and rate-limited, and known firmware / USB-mode-switch extension selectors can never be written.
 
 ## How Direct USB Hardware Control Works

@@ -129,7 +129,8 @@ public struct AdvancedTabView: View {
                     (camera.backlightCompensation.maximum - camera.backlightCompensation.minimum) > 1 {
                     PanelSliderRow(
                         label: "Level",
-                        labelWidth: 52,
+                        labelWidth: 68,
+                        controlID: "backlight_compensation",
                         state: camera.backlightCompensation,
                         leftIcon: {
                             Image(systemName: "circle.dotted")
@@ -232,14 +233,13 @@ public struct AdvancedTabView: View {
                     .toggleStyle(.checkbox)
                     .font(.system(size: 12))
                     .disabled(!camera.focusAuto.isSupported)
-
-                    Text("#")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                    // Checkbox + spacing + "#" span Level's 68 pt label column, so both sliders line up
+                    .frame(width: 52, alignment: .leading)
 
                     PanelSliderRow(
-                        label: "",
-                        labelWidth: 0,
+                        label: "#",
+                        labelWidth: 8,
+                        controlID: "focus",
                         state: camera.focusAbsolute,
                         isLockedByAuto: camera.focusAuto.isSupported && camera.focusAuto.current,
                         leftIcon: {
@@ -265,6 +265,7 @@ public struct AdvancedTabView: View {
                 PanelSliderRow(
                     label: "Zoom",
                     labelWidth: 68,
+                    controlID: "zoom",
                     state: activeZoomState,
                     formattedValue: activeZoomState.isSupported ? activeZoomState.formattedZoomShort : nil,
                     leftIcon: {
@@ -286,8 +287,10 @@ public struct AdvancedTabView: View {
                 PanelSliderRow(
                     label: "Pan",
                     labelWidth: 68,
+                    controlID: "pan",
                     state: camera.panAbsolute,
                     formattedValue: camera.panAbsolute.isSupported ? camera.panAbsolute.formattedArcsecondsDegrees : nil,
+                    fieldScale: 3600,
                     leftIcon: {
                         Image(systemName: "arrow.left.to.line")
                             .font(.system(size: 12))
@@ -301,8 +304,10 @@ public struct AdvancedTabView: View {
                 PanelSliderRow(
                     label: "Tilt",
                     labelWidth: 68,
+                    controlID: "tilt",
                     state: camera.tiltAbsolute,
                     formattedValue: camera.tiltAbsolute.isSupported ? camera.tiltAbsolute.formattedArcsecondsDegrees : nil,
+                    fieldScale: 3600,
                     leftIcon: {
                         Image(systemName: "arrow.up.to.line")
                             .font(.system(size: 12))
@@ -317,6 +322,7 @@ public struct AdvancedTabView: View {
                     PanelSliderRow(
                         label: "Aperture",
                         labelWidth: 68,
+                        controlID: "iris",
                         state: camera.irisAbsolute,
                         isLockedByAuto: !camera.autoExposureMode.allowsManualIris,
                         leftIcon: { Image(systemName: "camera.aperture").font(.system(size: 11)) },
@@ -328,6 +334,7 @@ public struct AdvancedTabView: View {
                     PanelSliderRow(
                         label: "Roll",
                         labelWidth: 68,
+                        controlID: "roll",
                         state: camera.rollAbsolute,
                         formattedValue: "\(camera.rollAbsolute.current)°",
                         leftIcon: { Image(systemName: "rotate.left").font(.system(size: 12)) },

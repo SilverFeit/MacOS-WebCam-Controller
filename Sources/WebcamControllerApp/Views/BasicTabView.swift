@@ -70,6 +70,7 @@ public struct BasicTabView: View {
                         PanelSliderRow(
                             label: "Exposure Time",
                             labelWidth: labelWidth,
+                            controlID: "exposure_time",
                             state: camera.exposureTime,
                             isLockedByAuto: !camera.autoExposureMode.allowsManualExposureTime,
                             logarithmicScale: true,
@@ -91,6 +92,7 @@ public struct BasicTabView: View {
                         PanelSliderRow(
                             label: "Gain",
                             labelWidth: labelWidth,
+                            controlID: "gain",
                             state: camera.gain,
                             leftIcon: {
                                 Image(systemName: "cellularbars", variableValue: 0.25)
@@ -113,6 +115,7 @@ public struct BasicTabView: View {
                     PanelSliderRow(
                         label: "Brightness",
                         labelWidth: labelWidth,
+                        controlID: "brightness",
                         state: camera.brightness,
                         leftIcon: {
                             Image(systemName: "sun.min")
@@ -129,6 +132,7 @@ public struct BasicTabView: View {
                     PanelSliderRow(
                         label: "Contrast",
                         labelWidth: labelWidth,
+                        controlID: "contrast",
                         state: camera.contrast,
                         isLockedByAuto: camera.contrastAuto.isSupported && camera.contrastAuto.current,
                         leftIcon: { DiamondBadgeIcon(.lowContrast) },
@@ -140,6 +144,7 @@ public struct BasicTabView: View {
                     PanelSliderRow(
                         label: "Hue",
                         labelWidth: labelWidth,
+                        controlID: "hue",
                         state: camera.hue,
                         isLockedByAuto: camera.hueAuto.isSupported && camera.hueAuto.current,
                         leftIcon: { DiamondBadgeIcon(.hueLeft) },
@@ -151,6 +156,7 @@ public struct BasicTabView: View {
                     PanelSliderRow(
                         label: "Saturation",
                         labelWidth: labelWidth,
+                        controlID: "saturation",
                         state: camera.saturation,
                         leftIcon: { DiamondBadgeIcon(.saturationLow) },
                         rightIcon: { DiamondBadgeIcon(.saturationHigh) }
@@ -161,6 +167,7 @@ public struct BasicTabView: View {
                     PanelSliderRow(
                         label: "Sharpness",
                         labelWidth: labelWidth,
+                        controlID: "sharpness",
                         state: camera.sharpness,
                         leftIcon: { DiamondBadgeIcon(.sharpnessSoft) },
                         rightIcon: { DiamondBadgeIcon(.sharpnessCrisp) }
@@ -171,6 +178,7 @@ public struct BasicTabView: View {
                     PanelSliderRow(
                         label: "Gamma",
                         labelWidth: labelWidth,
+                        controlID: "gamma",
                         state: camera.gamma,
                         leftIcon: { DiamondBadgeIcon(.gammaLow) },
                         rightIcon: { DiamondBadgeIcon(.gammaHigh) }
@@ -221,14 +229,13 @@ public struct BasicTabView: View {
                         .toggleStyle(.checkbox)
                         .font(.system(size: 12))
                         .disabled(!camera.whiteBalanceAuto.isSupported)
-
-                        Text("#")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                        // Checkbox + spacing + "#" span the label column, so the slider lines up with Exposure Time
+                        .frame(width: labelWidth - 16, alignment: .leading)
 
                         PanelSliderRow(
-                            label: "",
-                            labelWidth: 0,
+                            label: "#",
+                            labelWidth: 8,
+                            controlID: "white_balance",
                             state: camera.whiteBalanceTemperature,
                             isLockedByAuto: camera.whiteBalanceAuto.isSupported && camera.whiteBalanceAuto.current,
                             formattedValue: camera.whiteBalanceTemperature.isSupported ? "\(camera.whiteBalanceTemperature.current)K" : nil,
