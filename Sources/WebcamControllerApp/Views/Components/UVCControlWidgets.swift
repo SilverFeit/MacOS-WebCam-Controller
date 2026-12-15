@@ -276,27 +276,24 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
     // Range icons: one step, or ×2 / ÷2 on a logarithmic slider (exposure)
     private func nudge(up: Bool) {
         guard isInteractive else { return }
-        let next: Int
-        if useLogStops {
-            next = up ? state.current * 2 : Int((Double(state.current) / 2).rounded())
-        } else {
-            next = state.current + (up ? state.step : -state.step)
+        let next = state.nudgedValue(up: up, logarithmic: useLogStops)
+        if next != state.current {
+            onChange(next)
         }
-        onChange(state.clampedAndSnapped(next))
     }
 
     // Field units: raw value / fieldScale (e.g. arcseconds shown as degrees)
     private func fieldText(_ raw: Int) -> String {
-        Int((Double(raw) / Double(fieldScale)).rounded()).formatted()
+        state.formattedFieldText(raw, fieldScale: fieldScale)
     }
 
     private func commitDraft() {
         // Untouched text must not write: a rounded display value would change the camera
         guard draft != fieldText(state.current) else { return }
-        // Accepts thousands separators ("4,500", "4 500"); invalid input shows the camera's value again
-        let digits = draft.filter { $0.isNumber || $0 == "-" }
-        if isInteractive, let typed = Int(digits) {
-            let value = state.clampedAndSnapped(typed * fieldScale)
+        // Accepts thousands separators, Unicode minus, and shutter notation (e.g. "1/60", "20ms") on exposure;
+        // invalid input reverts cleanly to the camera's current value.
+        if isInteractive,
+           let value = state.parseFieldInput(draft, fieldScale: fieldScale, allowShutterNotation: useLogStops) {
             if value != state.current { onChange(value) }
             draft = fieldText(value)
         } else {
@@ -310,13 +307,18 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
         isNumberMode.toggle()
     }
 
+    private var stepHelpLabel: String {
+        let scaled = Int((Double(state.step) / Double(fieldScale)).rounded())
+        return scaled > 0 ? scaled.formatted() : "\(state.step) raw"
+    }
+
     private func rangeIcon<Icon: View>(_ icon: Icon, up: Bool) -> some View {
         icon
             .frame(width: 16, height: 16)
             .opacity(isInteractive ? 0.9 : 0.35)
             .modifier(HoverHighlight(isEnabled: isInteractive, isOn: false))
             .onTapGesture { nudge(up: up) }
-            .help(isInteractive ? (useLogStops ? (up ? "Double" : "Halve") : (up ? "+" : "−") + fieldText(state.step)) : "")
+            .help(isInteractive ? (useLogStops ? (up ? "Double" : "Halve") : (up ? "+" : "−") + stepHelpLabel) : "")
     }
 
     private var numberEntry: some View {
@@ -343,6 +345,7 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
         .font(.system(size: 11))
         .foregroundStyle(isInteractive ? Color.primary : Color.secondary)
         .onAppear { draft = fieldText(state.current) }
+        .onDisappear { commitDraft() }
         // Also while focused: otherwise ↺ or an icon step would be undone by the old text when the field loses focus
         .onChange(of: state.current) { _, newValue in
             draft = fieldText(newValue)

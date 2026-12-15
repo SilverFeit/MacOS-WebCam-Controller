@@ -241,6 +241,7 @@ public struct MenuBarPopoverView: View {
         // Hidden, not removed, so the popover keeps its size while the camera is read.
         .opacity(manager.isRefreshingSelectedCamera ? 0 : 1)
         .disabled(manager.isRefreshingSelectedCamera)
+        .allowsHitTesting(!manager.isRefreshingSelectedCamera)
         .overlay {
             if manager.isRefreshingSelectedCamera {
                 Text("Reading camera…")
