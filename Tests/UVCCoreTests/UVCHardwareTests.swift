@@ -420,12 +420,16 @@ struct UVCHardwareTestSuite {
             let originalSnapshot = camera.captureSnapshot()
             defer { camera.applySnapshot(originalSnapshot) }
 
-            let customBrightness = camera.brightness.defaultValue + 12 <= camera.brightness.maximum
-                ? camera.brightness.defaultValue + 12
-                : camera.brightness.defaultValue - 12
-            let customContrast = camera.contrast.defaultValue + 8 <= camera.contrast.maximum
-                ? camera.contrast.defaultValue + 8
-                : camera.contrast.defaultValue - 8
+            func pickCustomValue(for control: NumericRangeControlState, offset: Int) -> Int {
+                let up = control.clampedAndSnapped(control.defaultValue + offset)
+                if up != control.defaultValue { return up }
+                let down = control.clampedAndSnapped(control.defaultValue - offset)
+                if down != control.defaultValue { return down }
+                return control.clampedAndSnapped(control.maximum)
+            }
+
+            let customBrightness = pickCustomValue(for: camera.brightness, offset: 12)
+            let customContrast = pickCustomValue(for: camera.contrast, offset: 8)
 
             try expect(camera.setBrightness(customBrightness), "Set custom brightness")
             try expect(camera.setContrast(customContrast), "Set custom contrast")
@@ -967,6 +971,77 @@ struct UVCHardwareTestSuite {
             try expect(camera.setBrightness(originalBrightness), "Concurrent local brightness write succeeded")
             _ = await inflightTask.value
             try expectEqual(camera.brightness.current, originalBrightness, "Local write was not overwritten by in-flight async refresh")
+        }
+
+        runTest("25. Precise Slider Field Parsing, Unicode Minus, Overflow Clamping, Shutter Entry & Nudging") {
+            let brightness = NumericRangeControlState(
+                isSupported: true, canSet: true,
+                minimum: -64, maximum: 64, step: 1, defaultValue: 0, current: 8
+            )
+            try expectEqual(brightness.parseFieldInput("12"), 12, "Plain positive integer")
+            try expectEqual(brightness.parseFieldInput("+12"), 12, "Leading plus integer")
+            try expectEqual(brightness.parseFieldInput("-15"), -15, "ASCII negative integer")
+            try expectEqual(brightness.parseFieldInput("\u{2212}15"), -15, "Unicode minus (U+2212) stays negative")
+            try expectEqual(brightness.parseFieldInput("  -200 "), -64, "Clamps below minimum")
+            try expectEqual(brightness.parseFieldInput("500"), 64, "Clamps above maximum")
+            try expectEqual(brightness.parseFieldInput("999999999999999999999999"), 64, "Huge positive integer clamps without overflow")
+            try expectEqual(brightness.parseFieldInput("-999999999999999999999999"), -64, "Huge negative integer clamps without overflow")
+            try expect(brightness.parseFieldInput("") == nil, "Empty string rejected")
+            try expect(brightness.parseFieldInput("   ") == nil, "Whitespace rejected")
+            try expect(brightness.parseFieldInput("12.5") == nil, "Decimal input rejected instead of becoming 125")
+            try expect(brightness.parseFieldInput("abc12") == nil, "Mixed alphanumeric rejected")
+            try expect(brightness.parseFieldInput("5-1") == nil, "Mid-string minus rejected")
+            try expect(brightness.parseFieldInput("1/60") == nil, "Slash rejected when shutter notation is disabled")
+            try expect(brightness.parseFieldInput(",10") == nil, "Leading separator rejected")
+            try expect(brightness.parseFieldInput("10,") == nil, "Trailing separator rejected")
+
+            let kelvin = NumericRangeControlState(
+                isSupported: true, canSet: true,
+                minimum: 2800, maximum: 6500, step: 10, defaultValue: 4600, current: 4600
+            )
+            try expectEqual(kelvin.parseFieldInput("4,500"), 4500, "Comma thousands separator")
+            try expectEqual(kelvin.parseFieldInput("4 500"), 4500, "Space thousands separator")
+            try expectEqual(kelvin.parseFieldInput("4\u{00A0}506"), 4510, "NBSP thousands separator + step snapping")
+            try expectEqual(kelvin.nudgedValue(up: true, logarithmic: false), 4610, "Linear nudge up by step")
+            try expectEqual(kelvin.nudgedValue(up: false, logarithmic: false), 4590, "Linear nudge down by step")
+
+            let pan = NumericRangeControlState(
+                isSupported: true, canSet: true,
+                minimum: -36000, maximum: 36000, step: 3600, defaultValue: 0, current: 0
+            )
+            try expectEqual(pan.formattedFieldText(18000, fieldScale: 3600), "5", "Pan raw arcseconds formatted as degrees")
+            try expectEqual(pan.parseFieldInput("5", fieldScale: 3600), 18000, "Pan degrees scaled to arcseconds")
+            try expectEqual(pan.parseFieldInput("+5°", fieldScale: 3600), 18000, "Pan with + and degree suffix")
+            try expectEqual(pan.parseFieldInput("\u{2212}5°", fieldScale: 3600), -18000, "Pan with Unicode minus and degree suffix")
+            try expectEqual(pan.parseFieldInput("9999999999999999", fieldScale: 3600), 36000, "Pan multiplication overflow clamps safely")
+            try expectEqual(pan.parseFieldInput("-9999999999999999", fieldScale: 3600), -36000, "Pan negative multiplication overflow clamps safely")
+
+            let exposure = NumericRangeControlState(
+                isSupported: true, canSet: true,
+                minimum: 1, maximum: 5000, step: 1, defaultValue: 156, current: 156
+            )
+            try expectEqual(exposure.parseFieldInput("39", allowShutterNotation: true), 39, "Raw exposure units")
+            try expectEqual(exposure.parseFieldInput("1/64", allowShutterNotation: true), 156, "Exposure shutter fraction 1/64")
+            try expectEqual(exposure.parseFieldInput("1/256s", allowShutterNotation: true), 39, "Exposure shutter fraction 1/256s")
+            try expectEqual(exposure.parseFieldInput("20ms", allowShutterNotation: true), 200, "Exposure milliseconds 20ms")
+            try expectEqual(exposure.parseFieldInput("1/0.000000000000001", allowShutterNotation: true), 5000, "Extreme shutter fraction clamps without overflow")
+            try expectEqual(exposure.nudgedValue(up: true, logarithmic: true), 312, "Log exposure nudge up doubles")
+            try expectEqual(exposure.nudgedValue(up: false, logarithmic: true), 78, "Log exposure nudge down halves")
+
+            var exposureAtMax = exposure
+            exposureAtMax.current = 4000
+            try expectEqual(exposureAtMax.nudgedValue(up: true, logarithmic: true), 5000, "Log exposure nudge up clamps at maximum")
+            var exposureAtMin = exposure
+            exposureAtMin.current = 1
+            try expectEqual(exposureAtMin.nudgedValue(up: false, logarithmic: true), 1, "Log exposure nudge down stays at minimum")
+
+            // Narrow contrast range (e.g. Microsoft LifeCam Studio 0...10, default 5)
+            let narrowContrast = NumericRangeControlState(
+                isSupported: true, canSet: true,
+                minimum: 0, maximum: 10, step: 1, defaultValue: 5, current: 5
+            )
+            let customNarrow = narrowContrast.clampedAndSnapped(narrowContrast.defaultValue + 8)
+            try expect(customNarrow != narrowContrast.defaultValue && customNarrow >= narrowContrast.minimum && customNarrow <= narrowContrast.maximum, "Narrow contrast range stays strictly in-bounds")
         }
 
         print("---------------------------------------------------------------")

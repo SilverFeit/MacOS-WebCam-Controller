@@ -102,6 +102,112 @@ public struct NumericRangeControlState: Equatable, Sendable {
         return min(max(snapped, minimum), maximum)
     }
 
+    /// Formats a raw register value in field display units (`raw / fieldScale`, e.g. arcseconds as whole degrees).
+    public func formattedFieldText(_ rawValue: Int, fieldScale: Int = 1) -> String {
+        let scale = max(1, fieldScale)
+        return Int((Double(rawValue) / Double(scale)).rounded()).formatted()
+    }
+
+    /// Parses user-typed text for a numeric control field, returning a clamped and step-snapped raw value
+    /// or `nil` when the input is not a valid number (or shutter expression when `allowShutterNotation` is true).
+    public func parseFieldInput(
+        _ rawInput: String,
+        fieldScale: Int = 1,
+        allowShutterNotation: Bool = false
+    ) -> Int? {
+        let scale = max(1, fieldScale)
+        var text = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        // Optional shutter notation (e.g. "1/60", "1/256s", "20ms", "0.5s") on logarithmic exposure fields.
+        if allowShutterNotation && scale == 1 {
+            let lower = text.lowercased()
+            if lower.contains("/") || lower.hasSuffix("ms") || lower.hasSuffix("s") {
+                guard let parsedShutter = UVCValueFormatter.parseShutterUnits(lower) else {
+                    return nil
+                }
+                return clampedAndSnapped(parsedShutter)
+            }
+        }
+
+        // Normalize Unicode minus/dashes so copy-pasted values like "−15" preserve their negative sign.
+        text = text
+            .replacingOccurrences(of: "\u{2212}", with: "-")
+            .replacingOccurrences(of: "\u{2013}", with: "-")
+            .replacingOccurrences(of: "\u{2014}", with: "-")
+
+        // Allow optional trailing degree sign for scaled arcsecond fields (Pan/Tilt).
+        if scale == 3600 && text.hasSuffix("°") {
+            text = String(text.dropLast()).trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { return nil }
+        }
+
+        var isNegative = false
+        if text.hasPrefix("-") {
+            isNegative = true
+            text.removeFirst()
+        } else if text.hasPrefix("+") {
+            text.removeFirst()
+        }
+        guard !text.isEmpty else { return nil }
+
+        // Accept ASCII decimal digits with thousands separators (comma, space, NBSP, narrow NBSP, underscore)
+        // strictly between digits; reject letters, decimal points, extra signs, or slashes.
+        var digits = ""
+        var previousWasSeparator = true
+        for scalar in text.unicodeScalars {
+            if scalar.value >= 48 && scalar.value <= 57 {
+                digits.append(Character(scalar))
+                previousWasSeparator = false
+            } else if scalar == "," || scalar == " " || scalar == "\u{00A0}" || scalar == "\u{202F}" || scalar == "_" {
+                guard !previousWasSeparator else { return nil }
+                previousWasSeparator = true
+            } else {
+                return nil
+            }
+        }
+        guard !digits.isEmpty, !previousWasSeparator else { return nil }
+
+        let signedDigits = isNegative ? "-\(digits)" : digits
+        guard let typed = Int(signedDigits) else {
+            // Valid integer that exceeds Int range: clamp cleanly to the corresponding endpoint.
+            return clampedAndSnapped(isNegative ? minimum : maximum)
+        }
+
+        let (scaled, overflow) = typed.multipliedReportingOverflow(by: scale)
+        if overflow {
+            return clampedAndSnapped(typed < 0 ? minimum : maximum)
+        }
+        return clampedAndSnapped(scaled)
+    }
+
+    /// Computes the next clamped and snapped value for a ± range-icon click (one step, or ×2/÷2 on logarithmic exposure).
+    public func nudgedValue(up: Bool, logarithmic: Bool) -> Int {
+        guard maximum > minimum else { return minimum }
+        if logarithmic && minimum >= 1 {
+            let base = max(minimum, current)
+            let raw: Int
+            if up {
+                raw = base > (maximum / 2) ? maximum : base * 2
+            } else {
+                raw = Int((Double(base) / 2.0).rounded())
+            }
+            let snapped = clampedAndSnapped(raw)
+            if snapped != current {
+                return snapped
+            }
+        }
+
+        let validStep = max(1, step)
+        let (candidate, overflow) = up
+            ? current.addingReportingOverflow(validStep)
+            : current.subtractingReportingOverflow(validStep)
+        if overflow {
+            return clampedAndSnapped(up ? maximum : minimum)
+        }
+        return clampedAndSnapped(candidate)
+    }
+
     /// Formats UVC absolute exposure time (100 µs units) into ms and approximate shutter fraction
     public var formattedExposureTime: String {
         guard current > 0 else { return "\(current)" }
@@ -156,19 +262,23 @@ public enum UVCValueFormatter {
         if let direct = Int(s) {
             return direct
         }
+        func safeUnits(_ rawDouble: Double) -> Int? {
+            guard rawDouble.isFinite, rawDouble > 0 else { return nil }
+            let upper = Double(Int.max / 2)
+            return max(1, Int(min(rawDouble, upper).rounded()))
+        }
         let withoutS = s.hasSuffix("s") && !s.hasSuffix("ms") ? String(s.dropLast()) : s
         if withoutS.contains("/") {
             let parts = withoutS.split(separator: "/", maxSplits: 1).map(String.init)
             if parts.count == 2, let num = Double(parts[0]), let den = Double(parts[1]), num > 0, den > 0 {
-                let sec = num / den
-                return max(1, Int((sec * 10_000.0).rounded()))
+                return safeUnits((num / den) * 10_000.0)
             }
         }
         if s.hasSuffix("ms"), let ms = Double(s.dropLast(2)), ms > 0 {
-            return max(1, Int((ms * 10.0).rounded()))
+            return safeUnits(ms * 10.0)
         }
         if s.hasSuffix("s"), let sec = Double(withoutS), sec > 0 {
-            return max(1, Int((sec * 10_000.0).rounded()))
+            return safeUnits(sec * 10_000.0)
         }
         return nil
     }
