@@ -157,7 +157,7 @@ public struct MenuBarPopoverView: View {
                     )
                     .padding(.trailing, 2)
                 }
-                .frame(maxHeight: 435)
+                .frame(height: 435)
 
                 Divider()
 
