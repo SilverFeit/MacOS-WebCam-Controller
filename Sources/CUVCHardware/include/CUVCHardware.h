@@ -83,6 +83,14 @@ typedef enum {
     CUVC_VS_CODEC_FRAME_BASED  = 3
 } CUVCStreamCodec;
 
+/// Uncompressed pixel chroma subsampling classification inferred from UVC VS format GUID FourCC
+typedef enum {
+    CUVC_SUBSAMPLING_UNKNOWN = 0,
+    CUVC_SUBSAMPLING_420     = 1,
+    CUVC_SUBSAMPLING_422     = 2,
+    CUVC_SUBSAMPLING_444     = 3
+} CUVCPixelSubsampling;
+
 #define CUVC_MAX_FPS_INTERVALS   16
 #define CUVC_MAX_STREAM_MODES    64
 #define CUVC_MAX_EXTENSION_UNITS 8
@@ -101,6 +109,8 @@ typedef struct {
     uint8_t  formatIndex;
     uint8_t  frameIndex;
     uint8_t  codec; // CUVCStreamCodec
+    uint8_t  pixelSubsampling; // CUVCPixelSubsampling
+    char     fourCC[5];
     uint16_t width;
     uint16_t height;
     uint32_t defaultFrameInterval100ns;

@@ -513,14 +513,14 @@ public final class CameraManager: ObservableObject {
         }
     }
 
-    public func selectAndApplyPreset(selectionID: String) {
+    public func selectAndApplyPreset(selectionID: String, verifySynchronously: Bool = false) {
         selectedPresetSelection = selectionID
         guard let cam = selectedCamera else { return }
         if selectionID == Self.cameraDefaultPresetSentinel {
             cam.resetAllToHardwareDefaults()
             statusMessage = "Restored Camera Default settings"
         } else if let preset = presetsForSelectedCamera.first(where: { $0.id.uuidString == selectionID }) {
-            cam.applySnapshot(preset.snapshot)
+            cam.applySnapshot(preset.snapshot, verifyManualWritesSynchronously: verifySynchronously)
             statusMessage = "Applied preset '\(preset.name)'"
         }
     }

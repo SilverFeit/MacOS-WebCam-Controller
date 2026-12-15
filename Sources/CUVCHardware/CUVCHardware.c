@@ -465,6 +465,50 @@ void cuvc_close_device(CUVCDeviceHandle *handle) {
 
 // MARK: - UVC VideoStreaming Descriptor Introspection & VS_PROBE / VS_COMMIT
 
+static void extract_fourcc_from_guid(const uint8_t *guid, char outFourCC[5]) {
+    memset(outFourCC, 0, 5);
+    if (!guid) return;
+    for (int i = 0; i < 4; i++) {
+        uint8_t b = guid[i];
+        if (b < 0x20 || b > 0x7E) {
+            outFourCC[0] = '\0';
+            return;
+        }
+        outFourCC[i] = (char)b;
+    }
+    outFourCC[4] = '\0';
+}
+
+static uint8_t classify_fourcc_subsampling(const char fourCC[5]) {
+    if (!fourCC || fourCC[0] == '\0') return CUVC_SUBSAMPLING_UNKNOWN;
+
+    // Normalize up to 4 ASCII chars for case-insensitive matching
+    char u[5] = {0};
+    for (int i = 0; i < 4 && fourCC[i] != '\0'; i++) {
+        char c = fourCC[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - ('a' - 'A'));
+        u[i] = c;
+    }
+
+    if (strcmp(u, "YUY2") == 0 || strcmp(u, "UYVY") == 0 ||
+        strcmp(u, "YVYU") == 0 || strcmp(u, "HDYC") == 0 ||
+        strcmp(u, "2VUY") == 0 || strcmp(u, "YUVS") == 0) {
+        return CUVC_SUBSAMPLING_422;
+    }
+    if (strcmp(u, "NV12") == 0 || strcmp(u, "I420") == 0 ||
+        strcmp(u, "IYUV") == 0 || strcmp(u, "YV12") == 0 ||
+        strcmp(u, "M420") == 0 || strcmp(u, "420V") == 0 ||
+        strcmp(u, "420F") == 0 || strcmp(u, "P010") == 0) {
+        return CUVC_SUBSAMPLING_420;
+    }
+    if (strcmp(u, "RGB ") == 0 || strcmp(u, "BGR3") == 0 ||
+        strcmp(u, "RGB3") == 0 || strcmp(u, "BGRA") == 0 ||
+        strcmp(u, "ARGB") == 0 || strcmp(u, "AYUV") == 0) {
+        return CUVC_SUBSAMPLING_444;
+    }
+    return CUVC_SUBSAMPLING_UNKNOWN;
+}
+
 static void append_unique_interval(CUVCStreamMode *mode, uint32_t interval100ns) {
     if (!mode || interval100ns == 0 || mode->intervalCount >= CUVC_MAX_FPS_INTERVALS) return;
     for (uint8_t i = 0; i < mode->intervalCount; i++) {
@@ -503,6 +547,8 @@ int cuvc_enumerate_stream_modes(
         int curAlt = -1;
         uint8_t curFormatIdx = 0;
         uint8_t curCodec = 0;
+        uint8_t curSubsampling = CUVC_SUBSAMPLING_UNKNOWN;
+        char curFourCC[5] = {0};
 
         while (off + 2 <= totalLen && modeCount < maxModes) {
             uint8_t dLen = p[off];
@@ -514,6 +560,10 @@ int cuvc_enumerate_stream_modes(
                 curAlt = p[off + 3];
                 curIntfClass = p[off + 5];
                 curIntfSub = p[off + 6];
+                curFormatIdx = 0;
+                curCodec = 0;
+                curSubsampling = CUVC_SUBSAMPLING_UNKNOWN;
+                memset(curFourCC, 0, sizeof(curFourCC));
             } else if (curIntfClass == kUSBVideoInterfaceClass &&
                        curIntfSub == 0x02 && // SC_VIDEOSTREAMING
                        curAlt == 0 &&
@@ -524,12 +574,30 @@ int cuvc_enumerate_stream_modes(
                 if (subType == UVC_VS_FORMAT_UNCOMPRESSED) {
                     curFormatIdx = p[off + 3];
                     curCodec = CUVC_VS_CODEC_UNCOMPRESSED;
+                    if (dLen >= 21) {
+                        extract_fourcc_from_guid(p + off + 5, curFourCC);
+                        curSubsampling = classify_fourcc_subsampling(curFourCC);
+                    } else {
+                        memset(curFourCC, 0, sizeof(curFourCC));
+                        curSubsampling = CUVC_SUBSAMPLING_UNKNOWN;
+                    }
                 } else if (subType == UVC_VS_FORMAT_MJPEG) {
                     curFormatIdx = p[off + 3];
                     curCodec = CUVC_VS_CODEC_MJPEG;
+                    memcpy(curFourCC, "MJPG", 5);
+                    curSubsampling = CUVC_SUBSAMPLING_UNKNOWN;
                 } else if (subType == UVC_VS_FORMAT_FRAME_BASED) {
                     curFormatIdx = p[off + 3];
                     curCodec = CUVC_VS_CODEC_FRAME_BASED;
+                    if (dLen >= 21) {
+                        extract_fourcc_from_guid(p + off + 5, curFourCC);
+                    } else {
+                        memset(curFourCC, 0, sizeof(curFourCC));
+                    }
+                    if (curFourCC[0] == '\0') {
+                        memcpy(curFourCC, "H264", 5);
+                    }
+                    curSubsampling = CUVC_SUBSAMPLING_UNKNOWN;
                 } else if ((subType == UVC_VS_FRAME_UNCOMPRESSED ||
                             subType == UVC_VS_FRAME_MJPEG ||
                             subType == UVC_VS_FRAME_FRAME_BASED) &&
@@ -541,6 +609,8 @@ int cuvc_enumerate_stream_modes(
                     mode.formatIndex = curFormatIdx;
                     mode.frameIndex = p[off + 3];
                     mode.codec = curCodec;
+                    mode.pixelSubsampling = curSubsampling;
+                    memcpy(mode.fourCC, curFourCC, 5);
                     mode.width = read_le16(p + off + 5);
                     mode.height = read_le16(p + off + 7);
 

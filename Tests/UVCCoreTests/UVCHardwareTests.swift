@@ -1044,6 +1044,231 @@ struct UVCHardwareTestSuite {
             try expect(customNarrow != narrowContrast.defaultValue && customNarrow >= narrowContrast.minimum && customNarrow <= narrowContrast.maximum, "Narrow contrast range stays strictly in-bounds")
         }
 
+        runTest("26. Auto-Unlock on Manual Adjustments (Exposure, White Balance, Focus)") {
+            let showcase = UVCCameraDevice.makeDocumentationShowcaseDevice()
+
+            // Enable Auto modes first
+            try expect(showcase.setAutoExposureMode(.aperturePriority), "Switch AE mode to Aperture Priority")
+            try expect(!showcase.autoExposureMode.allowsManualExposureTime, "Exposure time starts locked by AE mode")
+            try expect(showcase.setWhiteBalanceAuto(true), "Enable White Balance Auto")
+            try expect(showcase.setFocusAuto(true), "Enable Focus Auto")
+
+            // Default autoUnlock: false preserves existing guardrails
+            try expect(!showcase.setExposureTime(200), "Default setExposureTime rejects while Auto is active")
+            try expect(!showcase.setWhiteBalanceTemperature(4200), "Default setWhiteBalanceTemperature rejects while Auto is active")
+            try expect(!showcase.setFocusAbsolute(90), "Default setFocusAbsolute rejects while Auto is active")
+
+            // Interaction with autoUnlock: true switches off Auto and applies the manual value
+            try expect(showcase.setExposureTime(200, autoUnlock: true), "setExposureTime(autoUnlock: true) unlocks and applies")
+            try expectEqual(showcase.autoExposureMode.current, .manual, "AE switched to Manual")
+            try expectEqual(showcase.exposureTime.current, 200, "Exposure time updated to 200")
+
+            try expect(showcase.setWhiteBalanceTemperature(4200, autoUnlock: true), "setWhiteBalanceTemperature(autoUnlock: true) unlocks and applies")
+            try expectEqual(showcase.whiteBalanceAuto.current, false, "White Balance Auto disabled")
+            try expectEqual(showcase.whiteBalanceTemperature.current, 4200, "White Balance updated to 4200K")
+
+            try expect(showcase.setFocusAbsolute(90, autoUnlock: true), "setFocusAbsolute(autoUnlock: true) unlocks and applies")
+            try expectEqual(showcase.focusAuto.current, false, "Focus Auto disabled")
+            try expectEqual(showcase.focusAbsolute.current, 90, "Focus updated to 90")
+        }
+
+        await runAsyncTest("27. Manual Write Read-Back Verification & Retry (ManualWriteVerifier)") {
+            final class MockRegisterBank: @unchecked Sendable {
+                private let lock = NSLock()
+                var currentValue = 0
+                var writeAttempts = 0
+                var succeedOnWriteAttempt = 1
+                var allowContinue = true
+
+                func read() -> Int {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return currentValue
+                }
+
+                func write(_ target: Int) -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    writeAttempts += 1
+                    if writeAttempts >= succeedOnWriteAttempt {
+                        currentValue = target
+                        return true
+                    }
+                    return true
+                }
+            }
+
+            let wbTarget = ManualWriteTarget(id: "white_balance", unit: 2, selector: 0x0A, bytes: 2, signed: false, target: 4500)
+
+            // A) Matches immediately on first read -> 0 retries, 0 writes
+            do {
+                let bank = MockRegisterBank()
+                bank.currentValue = 4500
+                let confirmed = ManualWriteVerifier.verifyAndRetrySync(
+                    targets: [wbTarget],
+                    maxAttempts: 5,
+                    delayMicroseconds: 0,
+                    read: { _ in bank.read() },
+                    write: { bank.write($0.target) }
+                )
+                try expectEqual(confirmed, 1, "Immediately matching target confirmed")
+                try expectEqual(bank.writeAttempts, 0, "Zero writes when register already matches")
+            }
+
+            // B) Slow-settling firmware ignores first 2 writes and accepts on 3rd (sync & async)
+            do {
+                let bank = MockRegisterBank()
+                bank.currentValue = 4600
+                bank.succeedOnWriteAttempt = 3
+                let confirmed = ManualWriteVerifier.verifyAndRetrySync(
+                    targets: [wbTarget],
+                    maxAttempts: 5,
+                    delayMicroseconds: 1_000,
+                    read: { _ in bank.read() },
+                    write: { bank.write($0.target) }
+                )
+                try expectEqual(confirmed, 1, "Sync retry converges on 3rd attempt")
+                try expectEqual(bank.writeAttempts, 3, "Stops immediately once verified")
+            }
+
+            do {
+                let bank = MockRegisterBank()
+                bank.currentValue = 4600
+                bank.succeedOnWriteAttempt = 3
+                let confirmed = await ManualWriteVerifier.verifyAndRetryAsync(
+                    targets: [wbTarget],
+                    maxAttempts: 5,
+                    delayNanoseconds: 1_000_000,
+                    shouldContinue: { bank.allowContinue },
+                    read: { _ in bank.read() },
+                    write: { bank.write($0.target) }
+                )
+                try expectEqual(confirmed, 1, "Async retry converges on 3rd attempt")
+                try expectEqual(bank.writeAttempts, 3, "Async retry stops immediately once verified")
+            }
+
+            // C) Superseded by newer mutation -> aborts immediately without further writes
+            do {
+                let bank = MockRegisterBank()
+                bank.currentValue = 4600
+                bank.succeedOnWriteAttempt = 99
+                bank.allowContinue = false
+                let confirmed = await ManualWriteVerifier.verifyAndRetryAsync(
+                    targets: [wbTarget],
+                    maxAttempts: 5,
+                    delayNanoseconds: 1_000_000,
+                    shouldContinue: { bank.allowContinue },
+                    read: { _ in bank.read() },
+                    write: { bank.write($0.target) }
+                )
+                try expectEqual(confirmed, 0, "Aborted retry confirms 0")
+                try expectEqual(bank.writeAttempts, 0, "No writes executed when shouldContinue is false")
+            }
+
+            // D) Permanently stuck register -> stops cleanly after maxAttempts
+            do {
+                let bank = MockRegisterBank()
+                bank.currentValue = 4600
+                bank.succeedOnWriteAttempt = 99
+                let confirmed = ManualWriteVerifier.verifyAndRetrySync(
+                    targets: [wbTarget],
+                    maxAttempts: 4,
+                    delayMicroseconds: 500,
+                    read: { _ in bank.read() },
+                    write: { bank.write($0.target) }
+                )
+                try expectEqual(confirmed, 0, "Stuck register returns 0 confirmed")
+                try expectEqual(bank.writeAttempts, 4, "Stops at exact maxAttempts")
+            }
+        }
+
+        runTest("28. Chroma Subsampling (4:2:2 vs 4:2:0) Preference & Effects-Aware 4K Selection") {
+            let nv12Mode = UVCStreamResolutionMode(
+                formatIndex: 2,
+                frameIndex: 1,
+                codec: .uncompressed,
+                pixelSubsampling: .yuv420,
+                fourCC: "NV12",
+                width: 1920,
+                height: 1080,
+                defaultFPS: 30,
+                supportedFPS: [UVCFrameRateOption(fps: 30)]
+            )
+            let yuy2Mode = UVCStreamResolutionMode(
+                formatIndex: 3,
+                frameIndex: 1,
+                codec: .uncompressed,
+                pixelSubsampling: .yuv422,
+                fourCC: "YUY2",
+                width: 1920,
+                height: 1080,
+                defaultFPS: 30,
+                supportedFPS: [UVCFrameRateOption(fps: 30)]
+            )
+            let mjpegNoFourCC = UVCStreamResolutionMode(
+                formatIndex: 1,
+                frameIndex: 1,
+                codec: .mjpeg,
+                width: 1920,
+                height: 1080,
+                defaultFPS: 60,
+                supportedFPS: [30, 60].map { UVCFrameRateOption(fps: $0) }
+            )
+
+            try expectEqual(yuy2Mode.formatBadge, "YUY2 4:2:2", "formatBadge includes FourCC and 4:2:2 label")
+            try expectEqual(nv12Mode.formatBadge, "NV12 4:2:0", "formatBadge includes FourCC and 4:2:0 label")
+            try expectEqual(mjpegNoFourCC.formatBadge, "MJPEG", "formatBadge falls back to codec title")
+
+            let deduped = UVCStreamValidator.resolutions(for: .uncompressed, in: [nv12Mode, yuy2Mode])
+            try expectEqual(deduped.count, 1, "Deduplicated by resolution")
+            try expectEqual(deduped.first?.pixelSubsampling, .yuv422, "Prefers 4:2:2 over 4:2:0 at equal FPS")
+
+            let natUncompressed = UVCStreamValidator.naturalSelection(in: [nv12Mode, yuy2Mode], minFPS: 30)
+            try expectEqual(natUncompressed?.formatIndex, yuy2Mode.formatIndex, "naturalSelection prefers 4:2:2 at equal resolution & FPS")
+
+            // Effects-aware selection skips 4K when sub-4K >= 30fps modes exist, and suggests 1080p@60 alternative
+            let mode4K = UVCStreamResolutionMode(
+                formatIndex: 1,
+                frameIndex: 1,
+                codec: .mjpeg,
+                width: 3840,
+                height: 2160,
+                defaultFPS: 30,
+                supportedFPS: [30].map { UVCFrameRateOption(fps: $0) }
+            )
+            let mode1080 = UVCStreamResolutionMode(
+                formatIndex: 1,
+                frameIndex: 2,
+                codec: .mjpeg,
+                width: 1920,
+                height: 1080,
+                defaultFPS: 30,
+                supportedFPS: [30, 60].map { UVCFrameRateOption(fps: $0) }
+            )
+
+            let mixedModes = [mode4K, mode1080]
+            let natMixed = UVCStreamValidator.naturalSelection(in: mixedModes, minFPS: 30)
+            try expectEqual(natMixed?.width, 3840, "naturalSelection still picks 4K")
+
+            let effectsSafe = UVCStreamValidator.preferredEffectsSafeSelection(in: mixedModes, minFPS: 30)
+            try expectEqual(effectsSafe?.width, 1920, "preferredEffectsSafeSelection skips 4K")
+            try expectEqual(effectsSafe?.fps, 60, "preferredEffectsSafeSelection picks 1080p@60")
+
+            if let sel4K = natMixed, let sel1080 = effectsSafe {
+                let altFor4K = UVCStreamValidator.effectsCompatibleAlternative(for: sel4K, in: mixedModes, minFPS: 30)
+                try expectEqual(altFor4K?.width, 1920, "4K mode offers 1080p@60 effects-compatible switch")
+                try expectEqual(altFor4K?.fps, 60)
+
+                let altFor1080 = UVCStreamValidator.effectsCompatibleAlternative(for: sel1080, in: mixedModes, minFPS: 30)
+                try expect(altFor1080 == nil, "Sub-4K mode does not show 4K effects warning alternative")
+            } else {
+                throw TestFailure("Expected non-nil stream selections")
+            }
+
+            let only4K = UVCStreamValidator.preferredEffectsSafeSelection(in: [mode4K], minFPS: 30)
+            try expectEqual(only4K?.width, 3840, "All-4K camera falls back to 4K cleanly")
+        }
+
         print("---------------------------------------------------------------")
         print(" Summary: \(passed) passed, \(skipped) skipped, \(failed) failed")
         print("===============================================================")

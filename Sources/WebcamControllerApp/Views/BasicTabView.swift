@@ -73,6 +73,7 @@ public struct BasicTabView: View {
                             controlID: "exposure_time",
                             state: camera.exposureTime,
                             isLockedByAuto: !camera.autoExposureMode.allowsManualExposureTime,
+                            autoUnlockOnInteract: camera.autoExposureMode.canAutoUnlockExposureTime,
                             logarithmicScale: true,
                             formattedValue: camera.exposureTime.isSupported ? camera.exposureTime.formattedShutterShort : nil,
                             leftIcon: {
@@ -84,7 +85,7 @@ public struct BasicTabView: View {
                                     .font(.system(size: 12))
                             }
                         ) { newValue in
-                            _ = camera.setExposureTime(newValue)
+                            _ = camera.setExposureTime(newValue, autoUnlock: true)
                         }
                     }
 
@@ -135,9 +136,10 @@ public struct BasicTabView: View {
                         controlID: "contrast",
                         state: camera.contrast,
                         isLockedByAuto: camera.contrastAuto.isSupported && camera.contrastAuto.current,
+                        autoUnlockOnInteract: camera.contrastAuto.canSet,
                         leftIcon: { DiamondBadgeIcon(.lowContrast) },
                         rightIcon: { DiamondBadgeIcon(.highContrast) }
-                    ) { _ = camera.setContrast($0) }
+                    ) { _ = camera.setContrast($0, autoUnlock: true) }
                 }
 
                 if !hideUnsupported || camera.hue.isSupported {
@@ -147,9 +149,10 @@ public struct BasicTabView: View {
                         controlID: "hue",
                         state: camera.hue,
                         isLockedByAuto: camera.hueAuto.isSupported && camera.hueAuto.current,
+                        autoUnlockOnInteract: camera.hueAuto.canSet,
                         leftIcon: { DiamondBadgeIcon(.hueLeft) },
                         rightIcon: { DiamondBadgeIcon(.hueRight) }
-                    ) { _ = camera.setHue($0) }
+                    ) { _ = camera.setHue($0, autoUnlock: true) }
                 }
 
                 if !hideUnsupported || camera.saturation.isSupported {
@@ -238,11 +241,12 @@ public struct BasicTabView: View {
                             controlID: "white_balance",
                             state: camera.whiteBalanceTemperature,
                             isLockedByAuto: camera.whiteBalanceAuto.isSupported && camera.whiteBalanceAuto.current,
+                            autoUnlockOnInteract: camera.whiteBalanceAuto.canSet,
                             formattedValue: camera.whiteBalanceTemperature.isSupported ? "\(camera.whiteBalanceTemperature.current)K" : nil,
                             leftIcon: { DiamondBadgeIcon(.kelvinCool) },
                             rightIcon: { DiamondBadgeIcon(.kelvinWarm) }
                         ) { newKelvin in
-                            _ = camera.setWhiteBalanceTemperature(newKelvin)
+                            _ = camera.setWhiteBalanceTemperature(newKelvin, autoUnlock: true)
                         }
                     }
                 }

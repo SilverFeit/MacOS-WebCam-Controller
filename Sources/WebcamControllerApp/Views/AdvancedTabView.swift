@@ -242,6 +242,7 @@ public struct AdvancedTabView: View {
                         controlID: "focus",
                         state: camera.focusAbsolute,
                         isLockedByAuto: camera.focusAuto.isSupported && camera.focusAuto.current,
+                        autoUnlockOnInteract: camera.focusAuto.canSet,
                         leftIcon: {
                             Image(systemName: "minus.square")
                                 .font(.system(size: 13))
@@ -251,7 +252,7 @@ public struct AdvancedTabView: View {
                                 .font(.system(size: 13))
                         }
                     ) { newFocus in
-                        _ = camera.setFocusAbsolute(newFocus)
+                        _ = camera.setFocusAbsolute(newFocus, autoUnlock: true)
                     }
                 }
             }
@@ -325,9 +326,10 @@ public struct AdvancedTabView: View {
                         controlID: "iris",
                         state: camera.irisAbsolute,
                         isLockedByAuto: !camera.autoExposureMode.allowsManualIris,
+                        autoUnlockOnInteract: camera.autoExposureMode.canAutoUnlockIris,
                         leftIcon: { Image(systemName: "camera.aperture").font(.system(size: 11)) },
                         rightIcon: { Image(systemName: "camera.aperture").font(.system(size: 13, weight: .bold)) }
-                    ) { _ = camera.setIrisAbsolute($0) }
+                    ) { _ = camera.setIrisAbsolute($0, autoUnlock: true) }
                 }
 
                 if camera.rollAbsolute.isSupported {
@@ -645,6 +647,7 @@ public struct AdvancedTabView: View {
                         .labelsHidden()
                         .controlSize(.small)
                         .frame(maxWidth: .infinity)
+                        .help("Hardware capture resolution. 4K modes typically disable macOS Portrait, Studio Light & Background video effects.")
 
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .font(.system(size: 11.5))
@@ -724,7 +727,7 @@ public struct AdvancedTabView: View {
                             Image(systemName: "checkmark.shield.fill")
                                 .font(.system(size: 10))
                                 .foregroundStyle(Color.accentColor)
-                            Text("Compatible at \(mode.displayTitle) [\(mode.codec.shortTitle)]: \(compatList) fps (max \(mode.maxFPS) fps)")
+                            Text("Compatible at \(mode.displayTitle) [\(mode.formatBadge)]: \(compatList) fps (max \(mode.maxFPS) fps)")
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -740,6 +743,24 @@ public struct AdvancedTabView: View {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
+                        }
+
+                        if let alt = camera.effectsCompatibleStreamAlternative {
+                            HStack(spacing: 6) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(Color.orange)
+                                Text("4K usually disables macOS Portrait, Studio Light & Background effects.")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                Spacer(minLength: 4)
+                                Button("Switch to \(alt.shortSummary)") {
+                                    _ = camera.applyStreamSelection(alt)
+                                }
+                                .controlSize(.mini)
+                            }
+                            .padding(.top, 2)
                         }
                     }
                     .padding(.top, 2)

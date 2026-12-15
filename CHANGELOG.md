@@ -4,6 +4,19 @@ All notable changes to **MacOS WebCam Controller** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-15
+
+### Added
+- **Precise Numeric Value Entry & Step Nudging on Sliders**: Click any slider label to toggle inline numeric entry (supporting thousands separators, Unicode minus, degree suffixes on Pan/Tilt, and shutter notation such as `1/60` or `20ms` on Exposure), click range icons to step or double/halve values, and commit pending edits cleanly on popover dismissal (PR #4 by `@aik099` + parsing/test hardening).
+- **Auto-Unlock on Manual Slider Adjustments**: Dragging, nudging, or typing into Exposure Time, White Balance Temperature, Focus, Contrast, Hue, or Aperture while Auto mode is enabled automatically switches that control to Manual and applies the new value in a single gesture.
+- **Uncompressed Chroma Subsampling (`4:2:2` vs `4:2:0`) Detection & Preference**: Reads `guidFormat` FourCC from USB UVC VideoStreaming descriptors (`YUY2`/`UYVY` `4:2:2` vs `NV12`/`I420` `4:2:0`), displays format subsampling badges (e.g. `YUY2 4:2:2`) in `Advanced`, and prefers `4:2:2` over `4:2:0` when resolution and FPS match.
+- **4K macOS Video Effects Advisory & One-Click Switch**: Detects 4K capture modes where macOS typically disables Portrait, Studio Light, and Background video effects (using USB descriptors only — zero Camera/Mic permissions) and offers a one-click `Switch to …` button to the highest effects-compatible mode (e.g. `1080p @ 60 fps`).
+
+### Changed
+- **Full-Height Menu Bar Popover Controls**: Expanded the Menu Bar popover control scroll area to full height (`435pt`) so basic controls remain visible without awkward clipping (PR #3 by `@aik099`).
+- **Read-Back Verification & Brief Retry on Preset Apply**: Confirms auto-gated manual registers (`GET_CUR`) after exiting Auto mode when applying presets and retries mismatched writes briefly (`ManualWriteVerifier`, asynchronous off-main-thread in the UI and synchronous in `webcamctl preset apply`) so slow-settling webcams apply presets reliably.
+- **Expanded Test Suite (`28` tests)**: Hardened Test 10 for narrow-range controls and added Tests 25–28 covering precise slider parsing/nudging, auto-unlock on manual adjustments, read-back retry verification, `4:2:2` preference, and effects-aware 4K selection.
+
 ## [1.2.1] - 2026-12-09
 
 ### Changed

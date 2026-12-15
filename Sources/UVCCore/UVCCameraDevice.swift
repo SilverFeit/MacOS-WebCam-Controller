@@ -100,6 +100,100 @@ private struct HardwareProbeSnapshot: Sendable {
     let vendorControls: [VendorXUControlState]
 }
 
+public struct ManualWriteTarget: Equatable, Sendable {
+    public let id: String
+    public let unit: UInt8
+    public let selector: UInt8
+    public let bytes: UInt8
+    public let signed: Bool
+    public let target: Int
+
+    public init(id: String, unit: UInt8, selector: UInt8, bytes: UInt8, signed: Bool, target: Int) {
+        self.id = id
+        self.unit = unit
+        self.selector = selector
+        self.bytes = bytes
+        self.signed = signed
+        self.target = target
+    }
+}
+
+public enum ManualWriteVerifier {
+    /// Reads back manual hardware targets and retries mismatched writes until confirmed or `maxAttempts` is reached.
+    /// Returns the number of targets verified equal to their desired value.
+    @discardableResult
+    public static func verifyAndRetrySync(
+        targets: [ManualWriteTarget],
+        maxAttempts: Int = 5,
+        delayMicroseconds: useconds_t = 120_000,
+        read: (ManualWriteTarget) -> Int?,
+        write: (ManualWriteTarget) -> Bool
+    ) -> Int {
+        guard !targets.isEmpty else { return 0 }
+        var remaining = targets.filter { read($0) != $0.target }
+        var confirmed = targets.count - remaining.count
+        if remaining.isEmpty { return confirmed }
+
+        for _ in 0..<max(1, maxAttempts) {
+            if delayMicroseconds > 0 {
+                usleep(delayMicroseconds)
+            }
+            var stillPending: [ManualWriteTarget] = []
+            for item in remaining {
+                _ = write(item)
+                if read(item) == item.target {
+                    confirmed += 1
+                } else {
+                    stillPending.append(item)
+                }
+            }
+            remaining = stillPending
+            if remaining.isEmpty { break }
+        }
+        return confirmed
+    }
+
+    /// Asynchronously reads back manual hardware targets off the caller's critical path and retries until confirmed, cancelled, or `maxAttempts` is reached.
+    @discardableResult
+    public static func verifyAndRetryAsync(
+        targets: [ManualWriteTarget],
+        maxAttempts: Int = 5,
+        delayNanoseconds: UInt64 = 120_000_000,
+        shouldContinue: @Sendable () async -> Bool,
+        read: @Sendable (ManualWriteTarget) -> Int?,
+        write: @Sendable (ManualWriteTarget) -> Bool
+    ) async -> Int {
+        guard !targets.isEmpty else { return 0 }
+        var remaining = targets.filter { read($0) != $0.target }
+        var confirmed = targets.count - remaining.count
+        if remaining.isEmpty { return confirmed }
+
+        for _ in 0..<max(1, maxAttempts) {
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            guard !Task.isCancelled, await shouldContinue() else {
+                return confirmed
+            }
+            var stillPending: [ManualWriteTarget] = []
+            for item in remaining {
+                guard !Task.isCancelled, await shouldContinue() else {
+                    return confirmed
+                }
+                _ = write(item)
+                if read(item) == item.target {
+                    confirmed += 1
+                } else {
+                    stillPending.append(item)
+                }
+            }
+            remaining = stillPending
+            if remaining.isEmpty { break }
+        }
+        return confirmed
+    }
+}
+
 @MainActor
 public final class UVCCameraDevice: ObservableObject, Identifiable {
     public nonisolated var id: String { identity.runtimeID }
@@ -111,6 +205,7 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         qos: .userInitiated
     )
     private var localMutationCounter: UInt64 = 0
+    private var presetConfirmTask: Task<Void, Never>?
 
     /// Timestamp of the last completed full hardware read (`refreshAllFromHardware` or `refreshAllFromHardwareAsync`).
     public private(set) var lastHardwareRefreshAt: Date?
@@ -294,6 +389,8 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     }
 
     public func disconnect() {
+        presetConfirmTask?.cancel()
+        presetConfirmTask = nil
         handleBox.close()
     }
 
@@ -608,6 +705,11 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     public var isStreamModifiedFromDefault: Bool {
         guard let sel = selectedStream, let def = defaultStream else { return false }
         return sel != def
+    }
+
+    public var effectsCompatibleStreamAlternative: UVCStreamSelection? {
+        guard let sel = selectedStream else { return nil }
+        return UVCStreamValidator.effectsCompatibleAlternative(for: sel, in: streamModes, minFPS: 30)
     }
 
     public func probeStreamModes(preserveUserSelection: Bool = false) {
@@ -1141,8 +1243,15 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     }
 
     @discardableResult
-    public func setExposureTime(_ value: Int) -> Bool {
-        guard autoExposureMode.allowsManualExposureTime else { return false }
+    public func setExposureTime(_ value: Int, autoUnlock: Bool = false) -> Bool {
+        if !autoExposureMode.allowsManualExposureTime {
+            guard autoUnlock,
+                  let targetMode = autoExposureMode.preferredManualExposureMode,
+                  setAutoExposureMode(targetMode) else {
+                return false
+            }
+            if handleBox.isOpen { usleep(4_000) }
+        }
         let ok = writeInt(value, state: &exposureTime, unit: ctUnit, selector: UInt8(CUVC_CT_EXPOSURE_TIME_ABSOLUTE_CONTROL.rawValue), bytes: 4, signed: false)
         if ok { lockedTargetSnapshot.exposureTime = exposureTime.current }
         return ok
@@ -1170,7 +1279,13 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     }
 
     @discardableResult
-    public func setContrast(_ value: Int) -> Bool {
+    public func setContrast(_ value: Int, autoUnlock: Bool = false) -> Bool {
+        if contrastAuto.isSupported && contrastAuto.current {
+            guard autoUnlock, contrastAuto.canSet, setContrastAuto(false) else {
+                return false
+            }
+            if handleBox.isOpen { usleep(4_000) }
+        }
         let ok = writeInt(value, state: &contrast, unit: puUnit, selector: UInt8(CUVC_PU_CONTRAST_CONTROL.rawValue), bytes: 2, signed: false)
         if ok { lockedTargetSnapshot.contrast = contrast.current }
         return ok
@@ -1184,7 +1299,13 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     }
 
     @discardableResult
-    public func setHue(_ value: Int) -> Bool {
+    public func setHue(_ value: Int, autoUnlock: Bool = false) -> Bool {
+        if hueAuto.isSupported && hueAuto.current {
+            guard autoUnlock, hueAuto.canSet, setHueAuto(false) else {
+                return false
+            }
+            if handleBox.isOpen { usleep(4_000) }
+        }
         let ok = writeInt(value, state: &hue, unit: puUnit, selector: UInt8(CUVC_PU_HUE_CONTROL.rawValue), bytes: 2, signed: true)
         if ok { lockedTargetSnapshot.hue = hue.current }
         return ok
@@ -1232,9 +1353,12 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     }
 
     @discardableResult
-    public func setWhiteBalanceTemperature(_ value: Int) -> Bool {
+    public func setWhiteBalanceTemperature(_ value: Int, autoUnlock: Bool = false) -> Bool {
         if whiteBalanceAuto.isSupported && whiteBalanceAuto.current {
-            return false
+            guard autoUnlock, whiteBalanceAuto.canSet, setWhiteBalanceAuto(false) else {
+                return false
+            }
+            if handleBox.isOpen { usleep(4_000) }
         }
         let ok = writeInt(value, state: &whiteBalanceTemperature, unit: puUnit, selector: UInt8(CUVC_PU_WHITE_BALANCE_TEMPERATURE_CONTROL.rawValue), bytes: 2, signed: false)
         if ok { lockedTargetSnapshot.whiteBalanceTemperature = whiteBalanceTemperature.current }
@@ -1289,9 +1413,12 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     }
 
     @discardableResult
-    public func setFocusAbsolute(_ value: Int) -> Bool {
+    public func setFocusAbsolute(_ value: Int, autoUnlock: Bool = false) -> Bool {
         if focusAuto.isSupported && focusAuto.current {
-            return false
+            guard autoUnlock, focusAuto.canSet, setFocusAuto(false) else {
+                return false
+            }
+            if handleBox.isOpen { usleep(4_000) }
         }
         let ok = writeInt(value, state: &focusAbsolute, unit: ctUnit, selector: UInt8(CUVC_CT_FOCUS_ABSOLUTE_CONTROL.rawValue), bytes: 2, signed: false)
         if ok { lockedTargetSnapshot.focusAbsolute = focusAbsolute.current }
@@ -1372,8 +1499,15 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
     }
 
     @discardableResult
-    public func setIrisAbsolute(_ value: Int) -> Bool {
-        guard autoExposureMode.allowsManualIris else { return false }
+    public func setIrisAbsolute(_ value: Int, autoUnlock: Bool = false) -> Bool {
+        if !autoExposureMode.allowsManualIris {
+            guard autoUnlock,
+                  let targetMode = autoExposureMode.preferredManualIrisMode,
+                  setAutoExposureMode(targetMode) else {
+                return false
+            }
+            if handleBox.isOpen { usleep(4_000) }
+        }
         let ok = writeInt(value, state: &irisAbsolute, unit: ctUnit, selector: UInt8(CUVC_CT_IRIS_ABSOLUTE_CONTROL.rawValue), bytes: 2, signed: false)
         if ok { lockedTargetSnapshot.irisAbsolute = irisAbsolute.current }
         return ok
@@ -1476,7 +1610,9 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         )
     }
 
-    public func applySnapshot(_ snapshot: CameraSettingsSnapshot) {
+    public func applySnapshot(_ snapshot: CameraSettingsSnapshot, verifyManualWritesSynchronously: Bool = false) {
+        presetConfirmTask?.cancel()
+        presetConfirmTask = nil
         localMutationCounter &+= 1
         // If snapshot saves both a manual register AND an Auto mode ON, unlock temporarily to write manual shadow register cleanly
         if let exp = snapshot.exposureTime,
@@ -1518,37 +1654,77 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
         }
 
         // Brief 5ms microcontroller state-machine settle when switching out of Auto mode
-        usleep(5_000)
+        if handleBox.isOpen {
+            usleep(5_000)
+        }
 
-        // 2. Apply manual numeric registers
+        // 2. Apply manual numeric registers and record auto-gated ones for read-back verification
+        var pendingConfirmations: [ManualWriteTarget] = []
+
         if let exp = snapshot.exposureTime, autoExposureMode.allowsManualExposureTime {
-            _ = setExposureTime(exp)
+            if setExposureTime(exp), handleBox.isOpen {
+                pendingConfirmations.append(ManualWriteTarget(
+                    id: "exposure_time", unit: ctUnit,
+                    selector: UInt8(CUVC_CT_EXPOSURE_TIME_ABSOLUTE_CONTROL.rawValue),
+                    bytes: 4, signed: false, target: exposureTime.current
+                ))
+            }
         }
         if let g = snapshot.gain { _ = setGain(g) }
         if let b = snapshot.brightness { _ = setBrightness(b) }
         if let c = snapshot.contrast, !(contrastAuto.isSupported && contrastAuto.current) {
-            _ = setContrast(c)
+            if setContrast(c), handleBox.isOpen {
+                pendingConfirmations.append(ManualWriteTarget(
+                    id: "contrast", unit: puUnit,
+                    selector: UInt8(CUVC_PU_CONTRAST_CONTROL.rawValue),
+                    bytes: 2, signed: false, target: contrast.current
+                ))
+            }
         }
         if let h = snapshot.hue, !(hueAuto.isSupported && hueAuto.current) {
-            _ = setHue(h)
+            if setHue(h), handleBox.isOpen {
+                pendingConfirmations.append(ManualWriteTarget(
+                    id: "hue", unit: puUnit,
+                    selector: UInt8(CUVC_PU_HUE_CONTROL.rawValue),
+                    bytes: 2, signed: true, target: hue.current
+                ))
+            }
         }
         if let s = snapshot.saturation { _ = setSaturation(s) }
         if let sh = snapshot.sharpness { _ = setSharpness(sh) }
         if let gm = snapshot.gamma { _ = setGamma(gm) }
         if let wbTemp = snapshot.whiteBalanceTemperature, !(whiteBalanceAuto.isSupported && whiteBalanceAuto.current) {
-            _ = setWhiteBalanceTemperature(wbTemp)
+            if setWhiteBalanceTemperature(wbTemp), handleBox.isOpen {
+                pendingConfirmations.append(ManualWriteTarget(
+                    id: "white_balance", unit: puUnit,
+                    selector: UInt8(CUVC_PU_WHITE_BALANCE_TEMPERATURE_CONTROL.rawValue),
+                    bytes: 2, signed: false, target: whiteBalanceTemperature.current
+                ))
+            }
         }
         if let plf = snapshot.powerLineFrequency { _ = setPowerLineFrequency(plf) }
         if let blc = snapshot.backlightCompensation { _ = setBacklightCompensation(blc) }
         if let fAbs = snapshot.focusAbsolute, !(focusAuto.isSupported && focusAuto.current) {
-            _ = setFocusAbsolute(fAbs)
+            if setFocusAbsolute(fAbs), handleBox.isOpen {
+                pendingConfirmations.append(ManualWriteTarget(
+                    id: "focus", unit: ctUnit,
+                    selector: UInt8(CUVC_CT_FOCUS_ABSOLUTE_CONTROL.rawValue),
+                    bytes: 2, signed: false, target: focusAbsolute.current
+                ))
+            }
         }
         if let zAbs = snapshot.zoomAbsolute { _ = setZoomAbsolute(zAbs) }
         if let dMult = snapshot.digitalMultiplier { _ = setDigitalMultiplier(dMult) }
         if let pAbs = snapshot.panAbsolute { _ = setPanAbsolute(pAbs) }
         if let tAbs = snapshot.tiltAbsolute { _ = setTiltAbsolute(tAbs) }
         if let iAbs = snapshot.irisAbsolute, autoExposureMode.allowsManualIris {
-            _ = setIrisAbsolute(iAbs)
+            if setIrisAbsolute(iAbs), handleBox.isOpen {
+                pendingConfirmations.append(ManualWriteTarget(
+                    id: "iris", unit: ctUnit,
+                    selector: UInt8(CUVC_CT_IRIS_ABSOLUTE_CONTROL.rawValue),
+                    bytes: 2, signed: false, target: irisAbsolute.current
+                ))
+            }
         }
         if let rAbs = snapshot.rollAbsolute { _ = setRollAbsolute(rAbs) }
         if let scan = snapshot.scanningMode { _ = setScanningMode(scan) }
@@ -1569,10 +1745,57 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
             _ = applyStreamSelection(validated)
         }
 
+        // Some cameras ignore manual writes sent right after exiting Auto mode; read back and retry briefly if needed.
+        let mismatched = pendingConfirmations.filter { target in
+            Self.readManualTarget(target, handleBox: handleBox) != target.target
+        }
+        if !mismatched.isEmpty {
+            let box = handleBox
+            if verifyManualWritesSynchronously {
+                _ = ManualWriteVerifier.verifyAndRetrySync(
+                    targets: mismatched,
+                    read: { Self.readManualTarget($0, handleBox: box) },
+                    write: { Self.writeManualTarget($0, handleBox: box) }
+                )
+            } else {
+                let expectedMutation = localMutationCounter
+                presetConfirmTask = Task.detached(priority: .userInitiated) { [weak self] in
+                    _ = await ManualWriteVerifier.verifyAndRetryAsync(
+                        targets: mismatched,
+                        shouldContinue: { [weak self] in
+                            await MainActor.run {
+                                guard let self else { return false }
+                                return self.localMutationCounter == expectedMutation && self.handleBox.isOpen
+                            }
+                        },
+                        read: { Self.readManualTarget($0, handleBox: box) },
+                        write: { Self.writeManualTarget($0, handleBox: box) }
+                    )
+                }
+            }
+        }
+
         lockedTargetSnapshot = captureSnapshot()
     }
 
+    private nonisolated static func readManualTarget(_ target: ManualWriteTarget, handleBox: CUVCHandleBox) -> Int? {
+        handleBox.withHandle { h -> Int? in
+            var val: Int64 = 0
+            return cuvc_get_int(h, UInt8(CUVC_REQ_GET_CUR.rawValue), target.unit, target.selector, target.bytes, target.signed, &val)
+                ? Int(val)
+                : nil
+        } ?? nil
+    }
+
+    private nonisolated static func writeManualTarget(_ target: ManualWriteTarget, handleBox: CUVCHandleBox) -> Bool {
+        handleBox.withHandle { h in
+            cuvc_set_int(h, target.unit, target.selector, target.bytes, target.signed, Int64(target.target))
+        } ?? false
+    }
+
     public func resetAllToHardwareDefaults() {
+        presetConfirmTask?.cancel()
+        presetConfirmTask = nil
         localMutationCounter &+= 1
         _ = resetStreamToDefault()
 
@@ -1647,6 +1870,8 @@ public final class UVCCameraDevice: ObservableObject, Identifiable {
 
     /// Resets image-processing controls (Exposure, Gain, Brightness, Contrast, Saturation, Sharpness, Gamma, Hue, White Balance, Backlight) to hardware defaults.
     public func resetImageToDefaults() {
+        presetConfirmTask?.cancel()
+        presetConfirmTask = nil
         if autoExposureMode.isSupported {
             if autoExposureMode.isModeSupported(.manual) {
                 _ = setAutoExposureMode(.manual)

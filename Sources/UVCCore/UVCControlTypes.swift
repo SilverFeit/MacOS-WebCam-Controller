@@ -401,6 +401,26 @@ public struct AutoExposureModeState: Equatable, Sendable {
     public var allowsManualIris: Bool {
         !isSupported || current.allowsManualIris
     }
+
+    public var preferredManualExposureMode: AutoExposureMode? {
+        if isModeSupported(.manual) { return .manual }
+        if isModeSupported(.shutterPriority) { return .shutterPriority }
+        return nil
+    }
+
+    public var preferredManualIrisMode: AutoExposureMode? {
+        if isModeSupported(.manual) { return .manual }
+        if isModeSupported(.aperturePriority) { return .aperturePriority }
+        return nil
+    }
+
+    public var canAutoUnlockExposureTime: Bool {
+        isSupported && canSet && preferredManualExposureMode != nil
+    }
+
+    public var canAutoUnlockIris: Bool {
+        isSupported && canSet && preferredManualIrisMode != nil
+    }
 }
 
 public struct CameraIdentity: Equatable, Hashable, Sendable, Codable {

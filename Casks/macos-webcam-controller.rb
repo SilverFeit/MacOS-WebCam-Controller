@@ -1,6 +1,6 @@
 cask "macos-webcam-controller" do
-  version "1.2.1"
-  sha256 "260fff0db10a983018da7e0a879813b6d9a7d26380b0fef9ed697d88a574fcad"
+  version "1.3.0"
+  sha256 "fe14f2eec68ff41c734fb3d092a9e1cb6edbf9793f0dbad98063e937e73b7c99"
 
   url "https://github.com/SilverFeit/MacOS-WebCam-Controller/releases/download/v#{version}/MacOS-WebCam-Controller-#{version}.dmg"
   name "MacOS WebCam Controller"

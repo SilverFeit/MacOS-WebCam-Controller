@@ -191,6 +191,7 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
     let labelWidth: CGFloat
     let state: NumericRangeControlState
     let isLockedByAuto: Bool
+    let autoUnlockOnInteract: Bool
     let logarithmicScale: Bool
     let formattedValue: String?
     let fieldScale: Int
@@ -216,6 +217,7 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
         controlID: String,
         state: NumericRangeControlState,
         isLockedByAuto: Bool = false,
+        autoUnlockOnInteract: Bool = false,
         logarithmicScale: Bool = false,
         formattedValue: String? = nil,
         fieldScale: Int = 1,
@@ -227,6 +229,7 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
         self.labelWidth = labelWidth
         self.state = state
         self.isLockedByAuto = isLockedByAuto
+        self.autoUnlockOnInteract = autoUnlockOnInteract
         self.logarithmicScale = logarithmicScale
         self.formattedValue = formattedValue
         self.fieldScale = max(1, fieldScale)
@@ -238,7 +241,15 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
     }
 
     private var isInteractive: Bool {
-        state.isSupported && state.canSet && !isLockedByAuto && state.maximum > state.minimum
+        state.isSupported && state.canSet && (!isLockedByAuto || autoUnlockOnInteract) && state.maximum > state.minimum
+    }
+
+    private var willAutoUnlock: Bool {
+        isLockedByAuto && autoUnlockOnInteract
+    }
+
+    private var autoUnlockHintSuffix: String {
+        willAutoUnlock ? " (Auto mode active — adjust to switch to Manual)" : ""
     }
 
     private var useLogStops: Bool {
@@ -315,10 +326,10 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
     private func rangeIcon<Icon: View>(_ icon: Icon, up: Bool) -> some View {
         icon
             .frame(width: 16, height: 16)
-            .opacity(isInteractive ? 0.9 : 0.35)
+            .opacity(isInteractive ? (willAutoUnlock ? 0.72 : 0.9) : 0.35)
             .modifier(HoverHighlight(isEnabled: isInteractive, isOn: false))
             .onTapGesture { nudge(up: up) }
-            .help(isInteractive ? (useLogStops ? (up ? "Double" : "Halve") : (up ? "+" : "−") + stepHelpLabel) : "")
+            .help(isInteractive ? (useLogStops ? (up ? "Double" : "Halve") : (up ? "+" : "−") + stepHelpLabel) + autoUnlockHintSuffix : "")
     }
 
     private var numberEntry: some View {
@@ -372,8 +383,9 @@ public struct PanelSliderRow<LeftIcon: View, RightIcon: View>: View {
             Slider(value: sliderBinding, in: sliderMin...sliderMax)
                 .controlSize(.small)
                 .disabled(!isInteractive)
-                .opacity(isNumberMode && state.isSupported ? 0 : 1)
+                .opacity(isNumberMode && state.isSupported ? 0 : (willAutoUnlock ? 0.72 : 1))
                 .allowsHitTesting(!(isNumberMode && state.isSupported))
+                .help(willAutoUnlock ? "Auto mode active — adjust to switch to Manual" : "")
                 .overlay {
                     if isNumberMode && state.isSupported { numberEntry }
                 }

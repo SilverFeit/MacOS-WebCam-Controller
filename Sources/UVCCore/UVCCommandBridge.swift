@@ -424,7 +424,7 @@ extension UVCCameraDevice {
                 _ = setContrastAuto(false)
                 usleep(4_000)
             }
-            try applyNumericRange(id, val, state: contrast, setter: setContrast)
+            try applyNumericRange(id, val, state: contrast, setter: { setContrast($0) })
 
         case "hue_auto":
             try applyBool(id, val, state: hueAuto, setter: setHueAuto)
@@ -434,7 +434,7 @@ extension UVCCameraDevice {
                 _ = setHueAuto(false)
                 usleep(4_000)
             }
-            try applyNumericRange(id, val, state: hue, setter: setHue)
+            try applyNumericRange(id, val, state: hue, setter: { setHue($0) })
 
         case "saturation":
             try applyNumericRange(id, val, state: saturation, setter: setSaturation)
@@ -461,7 +461,7 @@ extension UVCCameraDevice {
                 usleep(4_000)
             }
             let cleaned = val.lowercased().hasSuffix("k") ? String(val.dropLast()) : val
-            try applyNumericRange(id, cleaned, state: whiteBalanceTemperature, setter: setWhiteBalanceTemperature)
+            try applyNumericRange(id, cleaned, state: whiteBalanceTemperature, setter: { setWhiteBalanceTemperature($0) })
 
         case "power_line_frequency":
             guard powerLineFrequency.isSupported else { throw UVCCommandError.unsupportedControl(id) }
@@ -500,7 +500,7 @@ extension UVCCameraDevice {
                 _ = setFocusAuto(false)
                 usleep(4_000)
             }
-            try applyNumericRange(id, val, state: focusAbsolute, setter: setFocusAbsolute)
+            try applyNumericRange(id, val, state: focusAbsolute, setter: { setFocusAbsolute($0) })
 
         case "zoom":
             if zoomAbsolute.isSupported {
@@ -525,7 +525,7 @@ extension UVCCameraDevice {
                 _ = setAutoExposureMode(.manual)
                 usleep(4_000)
             }
-            try applyNumericRange(id, val, state: irisAbsolute, setter: setIrisAbsolute)
+            try applyNumericRange(id, val, state: irisAbsolute, setter: { setIrisAbsolute($0) })
 
         case "roll":
             try applyNumericRange(id, val, state: rollAbsolute, setter: setRollAbsolute)

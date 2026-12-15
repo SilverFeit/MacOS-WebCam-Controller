@@ -496,7 +496,7 @@ private struct WebcamCTL {
                     }) else {
                         throw CLIError("no preset named '\(presetName)' for \(cam.identity.productName)")
                     }
-                    manager.selectAndApplyPreset(selectionID: match.id.uuidString)
+                    manager.selectAndApplyPreset(selectionID: match.id.uuidString, verifySynchronously: true)
                     CameraManager.postExternalSyncNotification()
                     if jsonOutput {
                         try printJSONObject(["applied": match.name])

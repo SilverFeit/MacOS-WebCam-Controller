@@ -4,7 +4,7 @@
 
 # MacOS WebCam Controller — User Guide
 
-**Version 1.2.0 · Direct USB UVC Hardware Control + WebSocket API + `webcamctl` CLI for Apple Silicon Macs**
+**Version 1.3.0 · Direct USB UVC Hardware Control + WebSocket API + `webcamctl` CLI for Apple Silicon Macs**
 
 </div>
 
@@ -59,7 +59,7 @@ At the bottom of **both** the Menu Bar popover and **Webcam Settings Panel**, th
 
 - **Live Status / Active Call Telemetry:** Shows current status when idle, or **`Live: <App> · <Width>×<Height>@<FPS>fps (<Duration>)`** with a green indicator while an app is streaming from the webcam.
 - **`Locked` Indicator:** Appears whenever the Anti-Reset Hardware Lock is enabled.
-- **Version & GitHub Redirect (`v1.2.0 · GitHub ↗`):** Click to open the official GitHub Releases page, or click the adjacent refresh icon (`↻`) to check for updates immediately.
+- **Version & GitHub Redirect (`v1.3.0 · GitHub ↗`):** Click to open the official GitHub Releases page, or click the adjacent refresh icon (`↻`) to check for updates immediately.
 - **Automatic Update Pill (`⬆ Update vX.Y.Z · GitHub ↗`):** Highlights automatically when a newer release is published on GitHub.
 
 ## Tabs Overview

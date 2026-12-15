@@ -34,6 +34,26 @@ public enum UVCVideoCodec: Int, CaseIterable, Codable, Sendable, Identifiable {
     }
 }
 
+public enum UVCPixelSubsampling: Int, Codable, Sendable, Comparable {
+    case unknown = 0
+    case yuv420 = 1
+    case yuv422 = 2
+    case yuv444 = 3
+
+    public static func < (lhs: UVCPixelSubsampling, rhs: UVCPixelSubsampling) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    public var shortLabel: String? {
+        switch self {
+        case .unknown: return nil
+        case .yuv420: return "4:2:0"
+        case .yuv422: return "4:2:2"
+        case .yuv444: return "4:4:4"
+        }
+    }
+}
+
 public struct UVCFrameRateOption: Equatable, Hashable, Codable, Sendable, Identifiable {
     public let fps: Int
     public let interval100ns: UInt32
@@ -57,6 +77,8 @@ public struct UVCStreamResolutionMode: Equatable, Hashable, Codable, Sendable, I
     public let formatIndex: UInt8
     public let frameIndex: UInt8
     public let codec: UVCVideoCodec
+    public let pixelSubsampling: UVCPixelSubsampling
+    public let fourCC: String
     public let width: Int
     public let height: Int
     public let defaultFPS: Int
@@ -82,6 +104,19 @@ public struct UVCStreamResolutionMode: Equatable, Hashable, Codable, Sendable, I
 
     public var maxFPS: Int {
         supportedFPS.last?.fps ?? defaultFPS
+    }
+
+    public var formatBadge: String {
+        let base = fourCC.isEmpty ? codec.shortTitle : fourCC
+        if let label = pixelSubsampling.shortLabel {
+            return "\(base) \(label)"
+        }
+        return base
+    }
+
+    /// Capture modes smaller than 4K keep macOS Portrait, Studio Light, and Background video effects enabled.
+    public var supportsMacOSVideoEffects: Bool {
+        width < 3840 && height < 2160
     }
 
     public var resolutionStandardBadge: String? {
@@ -121,6 +156,8 @@ public struct UVCStreamResolutionMode: Equatable, Hashable, Codable, Sendable, I
         formatIndex: UInt8,
         frameIndex: UInt8,
         codec: UVCVideoCodec,
+        pixelSubsampling: UVCPixelSubsampling = .unknown,
+        fourCC: String = "",
         width: Int,
         height: Int,
         defaultFPS: Int,
@@ -131,6 +168,8 @@ public struct UVCStreamResolutionMode: Equatable, Hashable, Codable, Sendable, I
         self.formatIndex = formatIndex
         self.frameIndex = frameIndex
         self.codec = codec
+        self.pixelSubsampling = pixelSubsampling
+        self.fourCC = fourCC
         self.width = width
         self.height = height
         let sorted = supportedFPS.sorted { $0.fps < $1.fps }
@@ -176,10 +215,18 @@ public struct UVCStreamResolutionMode: Equatable, Hashable, Codable, Sendable, I
         let rawDefFPS = UVCFrameRateOption.fpsFromInterval(defIv)
         let matchedDefOption = sortedOptions.min(by: { abs($0.fps - rawDefFPS) < abs($1.fps - rawDefFPS) })!
 
+        let parsedFourCC: String = withUnsafePointer(to: cMode.fourCC) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: 5) { cStr in
+                String(cString: cStr).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
         self.vsInterfaceNumber = cMode.videoStreamingInterfaceNumber
         self.formatIndex = cMode.formatIndex
         self.frameIndex = cMode.frameIndex
         self.codec = codec
+        self.pixelSubsampling = UVCPixelSubsampling(rawValue: Int(cMode.pixelSubsampling)) ?? .unknown
+        self.fourCC = parsedFourCC
         self.width = Int(cMode.width)
         self.height = Int(cMode.height)
         self.defaultFPS = matchedDefOption.fps
@@ -252,6 +299,10 @@ public struct UVCStreamSelection: Equatable, Hashable, Codable, Sendable {
     public var detailedSummary: String {
         "\(width)×\(height) @ \(fps) fps (\(codec.shortTitle))"
     }
+
+    public var supportsMacOSVideoEffects: Bool {
+        width < 3840 && height < 2160
+    }
 }
 
 public enum UVCStreamValidator {
@@ -272,7 +323,8 @@ public enum UVCStreamValidator {
         var uniqueByRes: [String: UVCStreamResolutionMode] = [:]
         for mode in modes where mode.codec == codec {
             if let existing = uniqueByRes[mode.resolutionKey] {
-                if mode.maxFPS > existing.maxFPS {
+                if mode.maxFPS > existing.maxFPS ||
+                    (mode.maxFPS == existing.maxFPS && mode.pixelSubsampling > existing.pixelSubsampling) {
                     uniqueByRes[mode.resolutionKey] = mode
                 }
             } else {
@@ -282,7 +334,8 @@ public enum UVCStreamValidator {
         return uniqueByRes.values.sorted { lhs, rhs in
             if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount > rhs.pixelCount }
             if lhs.width != rhs.width { return lhs.width > rhs.width }
-            return lhs.maxFPS > rhs.maxFPS
+            if lhs.maxFPS != rhs.maxFPS { return lhs.maxFPS > rhs.maxFPS }
+            return lhs.pixelSubsampling > rhs.pixelSubsampling
         }
     }
 
@@ -326,7 +379,7 @@ public enum UVCStreamValidator {
         return UVCStreamSelection(mode: defMode, option: opt)
     }
 
-    /// Highest resolution mode with `>= minFPS` (16:9 aspect ratio preferred) and the highest frame rate at that size (e.g. 60 over 30).
+    /// Highest resolution mode with `>= minFPS` (16:9 aspect ratio preferred), highest frame rate at that size (e.g. 60 over 30), and highest chroma subsampling (`4:2:2` over `4:2:0`).
     public static func naturalSelection(in modes: [UVCStreamResolutionMode], minFPS: Int = 30) -> UVCStreamSelection? {
         guard let primaryCodec = availableCodecs(in: modes).first else { return nil }
         let codecModes = modes.filter { $0.codec == primaryCodec }
@@ -336,11 +389,28 @@ public enum UVCStreamValidator {
         let pool = wide.isEmpty ? candidates : wide
         guard let bestMode = pool.max(by: { lhs, rhs in
             if lhs.pixelCount != rhs.pixelCount { return lhs.pixelCount < rhs.pixelCount }
-            return lhs.maxFPS < rhs.maxFPS
+            if lhs.maxFPS != rhs.maxFPS { return lhs.maxFPS < rhs.maxFPS }
+            return lhs.pixelSubsampling < rhs.pixelSubsampling
         }), let highestFPSOption = bestMode.supportedFPS.last else {
             return nil
         }
         return UVCStreamSelection(mode: bestMode, option: highestFPSOption)
+    }
+
+    /// Best natural resolution that keeps macOS system video effects (Portrait, Studio Light, Background) enabled, falling back to all modes if only 4K exists.
+    public static func preferredEffectsSafeSelection(in modes: [UVCStreamResolutionMode], minFPS: Int = 30) -> UVCStreamSelection? {
+        naturalSelection(in: modes.filter(\.supportsMacOSVideoEffects), minFPS: minFPS)
+            ?? naturalSelection(in: modes, minFPS: minFPS)
+    }
+
+    /// Suggests the best effects-compatible capture mode when `current` runs at 4K (where macOS typically disables video effects); `nil` otherwise.
+    public static func effectsCompatibleAlternative(
+        for current: UVCStreamSelection,
+        in modes: [UVCStreamResolutionMode],
+        minFPS: Int = 30
+    ) -> UVCStreamSelection? {
+        guard !current.supportsMacOSVideoEffects else { return nil }
+        return naturalSelection(in: modes.filter(\.supportsMacOSVideoEffects), minFPS: minFPS)
     }
 
     /// Maps a live `CUVCActiveStreamState` read from USB `VS_COMMIT_CONTROL` / `VS_PROBE_CONTROL` into a validated selection.
